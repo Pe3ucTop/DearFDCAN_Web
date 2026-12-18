@@ -79,16 +79,7 @@ void ParseMessage(const uint8_t* b, int size, bool with_ts, std::vector<CanMessa
             m.has_hw_timestamp = true;
         }
         out.push_back(m);
-        if (events && events->size() < kMaxEventsPerTransfer) {
-            char line[40];
-            std::snprintf(line, sizeof(line), "E%08X:", err_id);
-            *events += line;
-            for (int i = 0; i < 8; ++i) {
-                std::snprintf(line, sizeof(line), "%02X", b[6 + i]);
-                *events += line;
-            }
-            *events += '\n';
-        }
+        if (events && events->size() < kMaxEventsPerTransfer) CanProtocolElmue::AppendErrorEvent(*events, err_id, b + 6);
         return;
     }
 
@@ -132,10 +123,11 @@ void CanProtocolElmue::ParseRx(const uint8_t* buffer, int length, bool with_time
     }
 }
 
-std::vector<uint8_t> CanProtocolElmue::BuildTxBuffer(const CanMessage& msg, uint8_t* marker_out) {
-    // Markers 1..255 identify the frame in its tx echo; 0 would mean "no echo". One counter for all adapters: a
-    // marker only has to be unique among the frames of one adapter that are still waiting for their echo.
-    static uint8_t next_marker = 0;
+std::vector<uint8_t> CanProtocolElmue::BuildTxBuffer(const CanMessage& msg, uint8_t* marker_out, uint8_t* counter) {
+    // Markers 1..255 identify the frame in its tx echo; 0 would mean "no echo". A marker has to be unique among the frames of
+    // one adapter that are still waiting for their echo, so every adapter counts on its own.
+    static uint8_t shared_marker = 0;
+    uint8_t& next_marker = counter ? *counter : shared_marker;
     if (++next_marker == 0) next_marker = 1;
 
     uint32_t can_id = msg.id & (msg.is_extended ? CAN_ID_EFF_MASK : CAN_ID_SFF_MASK);
@@ -206,6 +198,27 @@ std::vector<uint8_t> CanProtocolElmue::BuildFilter(ElmFilterOp op, uint32_t filt
     return out;
 }
 
+const char* CanProtocolElmue::PinOpText(int op) {
+    switch (op) {
+        case ELM_PIN_OUT_LOW:      return "output low";
+        case ELM_PIN_OUT_HIGH:     return "output high";
+        case ELM_PIN_IN_NO_PULL:   return "input, no pull";
+        case ELM_PIN_IN_PULL_DOWN: return "input, pull-down";
+        case ELM_PIN_IN_PULL_UP:   return "input, pull-up";
+        case ELM_PIN_DISABLE:      return "disable";
+        case ELM_PIN_ENABLE:       return "enable";
+        default:                   return "?";
+    }
+}
+
+std::vector<uint8_t> CanProtocolElmue::BuildPinStatus(ElmPinOp op, uint16_t pin_id) {
+    ElmPinStatus p = {};
+    p.operation = op;
+    p.pin_id = pin_id;
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&p);
+    return std::vector<uint8_t>(b, b + sizeof(p));
+}
+
 uint32_t CanProtocolElmue::ModeFlags(uint32_t features, bool want_timestamp) {
     uint32_t flags = ELM_FEATURE_PROTOCOL;
     if (features & ELM_FEATURE_USB_BLOBS) flags |= ELM_FEATURE_USB_BLOBS;
@@ -219,7 +232,8 @@ bool CanProtocolElmue::ParseBoardInfo(const uint8_t* data, int length, ElmBoardI
     std::memcpy(&info, data, std::min<size_t>(static_cast<size_t>(length), sizeof(info)));
     info.mcu_name[sizeof(info.mcu_name) - 1] = 0;
     info.board_name[sizeof(info.board_name) - 1] = 0;
-    if (length < static_cast<int>(sizeof(info))) info.board_flags = 0;
+    if (length < static_cast<int>(ELM_BOARD_INFO_FLAGS)) info.board_flags = 0;
+    if (length < static_cast<int>(sizeof(info))) info.tx_queue_bytes = 0;
     return true;
 }
 
@@ -290,6 +304,17 @@ ElmErrorInfo CanProtocolElmue::DecodeError(uint32_t err_id, const uint8_t d[8]) 
         info.state_known = true;
     }
     return info;
+}
+
+void CanProtocolElmue::AppendErrorEvent(std::string& events, uint32_t err_id, const uint8_t data[8]) {
+    char line[40];
+    std::snprintf(line, sizeof(line), "E%08X:", static_cast<unsigned>(err_id));
+    events += line;
+    for (int i = 0; i < 8; ++i) {
+        std::snprintf(line, sizeof(line), "%02X", data[i]);
+        events += line;
+    }
+    events += '\n';
 }
 
 bool CanProtocolElmue::ParseErrorEvent(const std::string& body, uint32_t& err_id, uint8_t data[8]) {

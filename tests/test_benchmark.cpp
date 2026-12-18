@@ -171,7 +171,169 @@ static void TestWindowFollowsReceiver() {
     CHECK(e.Due(20.0, 10, 60) == 10);                             // no receiver chosen: a receiver count would be ignored
 }
 
+// "Find the maximum" against a model adapter that takes `capacity` frames/s and loses 5 % of whatever is offered above that
+static BenchResult ModelRun(int rate, double capacity, bool finished = true) {
+    BenchResult r;
+    r.valid = true;
+    r.stop_reason = finished ? "finished" : "stopped";
+    r.has_receiver = true;
+    r.sent = static_cast<uint64_t>(rate) * 3;
+    r.lost = rate > capacity ? static_cast<int64_t>(r.sent / 20) : 0;
+    r.received = r.sent - static_cast<uint64_t>(r.lost);
+    r.fps = r.received / 3.0;
+    return r;
+}
+
+static int RunSweep(BenchSweep& s, double capacity, int max_runs = 100, double capacity_no_echo = -1.0) {
+    SweepRun run;
+    int runs = 0;
+    while (s.Next(run) && runs < max_runs) {
+        // window runs: echo paced, the model passes them with what the window allows
+        const int rate = run.window > 0 ? run.window * 30 : run.rate;
+        s.Report(ModelRun(rate, run.no_echo && capacity_no_echo > 0 ? capacity_no_echo : capacity));
+        ++runs;
+    }
+    return runs;
+}
+
+static void TestSweep() {
+    BenchSweep s;
+    SweepConfig c;
+    c.start_fps = 1000;
+    c.max_fps = 19324.0;
+    c.refine_steps = 6;
+    s.Start(c);
+    const int runs = RunSweep(s, 7000.0);
+    CHECK(!s.Active() && s.best().size() == 1 && runs < 20);
+    CHECK(s.best()[0].rate <= 7000 && s.best()[0].rate >= 6800 && !s.best()[0].bus_limited);     // within 3 % below the capacity
+    for (const SweepPoint& p : s.points()) CHECK(p.pass == (p.rate <= 7000));
+
+    // an adapter faster than the bus: the search stops at what the bit rates allow
+    s.Start(c);
+    RunSweep(s, 1e9);
+    CHECK(s.best().size() == 1 && s.best()[0].bus_limited && s.best()[0].rate == 19324);
+
+    // every number of FIFO slots gets a search of its own
+    c.fifo_slots = {64, 32, 16};
+    s.Start(c);
+    SweepRun run;
+    CHECK(s.Next(run) && run.rate == 1000 && run.fifo_slots == 64 && !run.no_echo && run.window == 0);
+    RunSweep(s, 5000.0);
+    CHECK(s.best().size() == 3 && s.best()[1].fifo_slots == 32 && s.best()[2].fifo_slots == 16 && s.best()[2].rate >= 4800);
+
+    // nothing passes: the result is 0; a run that was stopped does not pass
+    c.fifo_slots = {64};
+    s.Start(c);
+    RunSweep(s, 5.0);
+    CHECK(s.best().size() == 1 && s.best()[0].rate == 0);
+    CHECK(!BenchSweep::Passed(ModelRun(100, 1000.0, false), 0.1) && BenchSweep::Passed(ModelRun(100, 1000.0), 0.1));
+    s.Start(c);
+    s.Stop();
+    CHECK(!s.Next(run));
+
+    // with and without echoes (the variants without come after), then one echo-paced run per window
+    c.fifo_slots = {64, 32};
+    c.also_no_echo = true;
+    c.windows = {50, 150};
+    s.Start(c);
+    RunSweep(s, 5000.0, 200, 9000.0);
+    CHECK(!s.Active() && s.best().size() == 4);
+    CHECK(!s.best()[0].no_echo && !s.best()[1].no_echo && s.best()[2].no_echo && s.best()[3].no_echo && s.best()[3].fifo_slots == 32);
+    CHECK(s.best()[0].rate <= 5000 && s.best()[0].rate >= 4900 && s.best()[2].rate <= 9000 && s.best()[2].rate >= 8800);
+    const size_t n = s.points().size();
+    CHECK(n >= 6 && s.points()[n - 2].window == 50 && s.points()[n - 1].window == 150 && s.points()[n - 1].rate == 0 && !s.points()[n - 1].no_echo);
+
+    // then the runs that keep the worker's queue full, with and without echoes
+    c.fill = 800;
+    s.Start(c);
+    RunSweep(s, 5000.0, 200, 9000.0);
+    const size_t m = s.points().size();
+    CHECK(!s.Active() && m == n + 2 && s.points()[m - 3].window == 150);
+    CHECK(s.points()[m - 2].fill == 800 && !s.points()[m - 2].no_echo && s.points()[m - 2].rate == 0 && s.points()[m - 2].window == 0);
+    CHECK(s.points()[m - 1].fill == 800 && s.points()[m - 1].no_echo);
+
+    // one fill run (and one without echoes) for every number of USB transfers in flight
+    c.fill_inflight = {1, 2};
+    s.Start(c);
+    RunSweep(s, 5000.0, 200, 9000.0);
+    const size_t k = s.points().size();
+    CHECK(!s.Active() && k == n + 4);
+    CHECK(s.points()[k - 4].inflight == 1 && !s.points()[k - 4].no_echo && s.points()[k - 3].inflight == 1 && s.points()[k - 3].no_echo);
+    CHECK(s.points()[k - 2].inflight == 2 && !s.points()[k - 2].no_echo && s.points()[k - 1].inflight == 2 && s.points()[k - 1].fill == 800);
+}
+
+// Keep the worker's queue full: the page tops it up from the worker's live counters; the rate counts what came back when the time was over
+static void TestQueueFill() {
+    TxBenchmark b;
+    BenchConfig c = MakeConfig();
+    c.rate_fps = 0;
+    c.queue_fill = 500;
+    c.duration_s = 2;
+    BenchStart base;
+    base.tx_taken = 1000; base.tx_queue_dropped = 7;              // counters of the earlier traffic
+    b.Start(c, 1000, 4000, 0.0, base);
+    BenchCounters now;
+    now.tx_taken = 1000; now.tx_queue_dropped = 7;
+    CHECK(b.Due(0.0, now) == 500);
+    for (int i = 0; i < 500; ++i) b.NextFrame();
+    CHECK(b.Due(16.0, now) == 0);                                 // nothing taken yet: the queue is full
+    now.tx_taken = 1300;
+    CHECK(b.Due(32.0, now) == 300);                               // 300 went to the adapter
+    for (int i = 0; i < 300; ++i) b.NextFrame();
+    now.tx_queue_dropped = 17;
+    CHECK(b.Due(48.0, now) == 10);                                // dropped frames left the queue too
+    now.tx_taken = 900;                                           // counters of a new connection: nothing is taken for granted
+    CHECK(b.Due(64.0, now) == 0);
+    // the end: 3000 received when the time was over, 3400 after the drain; the rate is 3000 / 2 s
+    BenchCounters end = now;
+    end.rx = 3000; end.echo = 3000;
+    b.Update(2000.0, end);
+    CHECK(b.state() == TxBenchmark::State::Draining);
+    end.rx = 3400; end.echo = 3400;
+    b.Update(3300.0, end);
+    CHECK(b.state() == TxBenchmark::State::Done && b.result().received == 3400 && b.result().queue_fill == 500 && b.result().window == 0);
+    CHECK(b.result().fps > 1499.0 && b.result().fps < 1501.0);
+
+    // a fixed rate ignores the fill
+    c.rate_fps = 100;
+    b.Start(c, 1000, 4000, 0.0, BenchStart());
+    CHECK(b.config().queue_fill == 0);
+}
+
+// Lost frames do not keep their place in the window: the newest sequence number that came back frees everything before it
+static void TestWindowBySequence() {
+    TxBenchmark b;
+    BenchConfig c = MakeConfig();                                 // a receiver, window 100
+    c.duration_s = 30;
+    b.Start(c, 500, 2000, 0.0, BenchStart());
+    CHECK(b.Due(0.0, 0, 0) == 100);
+    for (int i = 0; i < 100; ++i) b.NextFrame();
+    BenchCounters now;
+    now.rx = 90;                                                  // 10 of the 100 were lost on the way ...
+    now.rx_seq = 99;                                              // ... but the last one arrived
+    CHECK(b.Due(10.0, now) == 100);                               // the whole window is free again (the counts alone: 90)
+    for (int i = 0; i < 100; ++i) b.NextFrame();
+    now.rx = 150; now.rx_seq = 160;                               // frames up to 160 of 200 are done
+    CHECK(b.Due(20.0, now) == 61);
+    now.rx_seq = 5000;                                            // never more than what was sent
+    CHECK(b.Due(30.0, now) == 100);
+
+    // a row reused from an earlier run: its sequence number counts only once a frame of this run arrived
+    TxBenchmark r;
+    BenchStart base;
+    base.rx = 500;
+    r.Start(c, 500, 2000, 0.0, base);
+    CHECK(r.Due(0.0, 0, 500) == 100);
+    for (int i = 0; i < 100; ++i) r.NextFrame();
+    BenchCounters old;
+    old.rx = 500; old.rx_seq = 70000;                             // still the old run's last frame
+    CHECK(r.Due(10.0, old) == 0);
+}
+
 int main() {
+    TestQueueFill();
+    TestWindowBySequence();
+    TestSweep();
     TestWindowFollowsReceiver();
     TestLostAndMissingEchoes();
     TestBitTime();

@@ -11,6 +11,8 @@
 
 // Maximum number of adapters handled at once. A device number (slot) is 0..kMaxDevices-1; the UI shows it 1-based.
 constexpr int kMaxDevices = 8;
+// CAN channels of one USB adapter at most (gs_usb icount + 1; the CANable 2.5 has up to 3). Every channel occupies a device slot of its own.
+constexpr int kMaxChannels = 4;
 
 // Supported USB-CAN hardware protocol backends
 enum CanProtocolType : int {
@@ -244,8 +246,11 @@ namespace CanProtocolUtils {
     // Same search, but only time-quanta counts whose segments fit the controller's registers are
     // considered (needed e.g. for the narrow data-phase registers of PEAK adapters). Returns false, leaving
     // out_bt untouched, if no combination fits.
+    // `prefer_low_brp` (the data phase of CAN FD): among the timings with the same bit rate the smallest prescaler wins. Transmitter
+    // delay compensation works only with a data prescaler of 1 or 2 (ISO 11898-1, 11.3.3); the CANable firmware switches it on
+    // whatever the prescaler is (at 2 Mbit/s and 160 MHz the old search chose 5 and no frame with BRS left the adapter).
     inline bool AutoCalculateBittiming(uint32_t fclk_hz, uint32_t target_bitrate_bps, float sample_point_pct,
-                                       const CanBitTimingLimits& limits, CanBittiming& out_bt) {
+                                       const CanBitTimingLimits& limits, CanBittiming& out_bt, bool prefer_low_brp = false) {
         if (fclk_hz == 0 || target_bitrate_bps == 0) return false;
 
         bool found = false;
@@ -266,7 +271,8 @@ namespace CanProtocolUtils {
             const double actual_bps = static_cast<double>(fclk_hz) / (static_cast<double>(brp) * total_tq);
             const double rate_err = std::abs(actual_bps - static_cast<double>(target_bitrate_bps));
             const double tq_penalty = std::abs(static_cast<int>(total_tq) - 16) * 0.1;
-            const double score = rate_err + tq_penalty;
+            // the prescaler steps (1 per step) outweigh the quanta count (0.1 per step) but never a bit rate error
+            const double score = rate_err + (prefer_low_brp ? brp + tq_penalty * 0.01 : tq_penalty);
             if (score >= best_error) continue;
 
             best_error = score;

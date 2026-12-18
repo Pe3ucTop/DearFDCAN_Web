@@ -31,6 +31,8 @@ else()
 endif()
 
 if(EXISTS ${IMGUI_DIR}/imgui.cpp)
+    set(APP_DIR ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web)
+    include(${APP_DIR}/ui/ui_sources.cmake)
     # Dear ImGui without the sanitizers (they make it very slow)
     add_library(imgui_native OBJECT
         ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp)
@@ -40,7 +42,7 @@ if(EXISTS ${IMGUI_DIR}/imgui.cpp)
     # app_ui.cpp compiles natively against stand-ins for <emscripten.h> and <GLFW/glfw3.h> (tests/stub)
     add_executable(test_app_ui
         test_app_ui.cpp ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web/app_ui.cpp ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web/benchmark.cpp
-        ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web/clipboard.cpp $<TARGET_OBJECTS:imgui_native>)
+        ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web/clipboard.cpp ${DEARFDCAN_UI_SOURCES} $<TARGET_OBJECTS:imgui_native>)
     # (can-engine: only the header can_wire.h, which the bridge header includes; the engine itself is not part of this program)
     target_include_directories(test_app_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub ${CMAKE_SOURCE_DIR}/apps/dearfdcan_web ${IMGUI_DIR}
                                                    $<TARGET_PROPERTY:can_engine,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -49,3 +51,16 @@ if(EXISTS ${IMGUI_DIR}/imgui.cpp)
 else()
     message(STATUS "Dear ImGui not found in IMGUI_DIR (${IMGUI_DIR}): test_app_ui is not built")
 endif()
+
+# The blocks of the project (BLOCKS.md): `ctest -L <block>` or `make test BLOCK=<block>` runs the tests of one block
+function(dearfdcan_block_label label)
+    foreach(t IN LISTS ARGN)
+        if(TEST ${t})
+            set_tests_properties(${t} PROPERTIES LABELS ${label})
+        endif()
+    endforeach()
+endfunction()
+dearfdcan_block_label(webusb    test_webusb_io)
+dearfdcan_block_label(webserial test_webserial_io test_serial_worker)
+dearfdcan_block_label(drivers   test_elmue test_clock_sync test_pcan_records)
+dearfdcan_block_label(gui       test_app_ui test_benchmark test_browser_clipboard)

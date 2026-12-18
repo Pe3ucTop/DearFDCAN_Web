@@ -85,6 +85,8 @@ public:
     // buffer holds several equally sized frames they are all returned.
     static std::vector<CanMessage> ParseRxBuffer(const uint8_t* buffer, int length);
     // Same, appending to `out` (lets a caller reuse one vector and avoid per-transfer allocations)
+    // `CanMessage::dev` of every parsed frame is the channel byte of the gs_usb frame (0 for a single-channel adapter); the caller sets
+    // the device slot from it
     static void ParseRxBuffer(const uint8_t* buffer, int length, std::vector<CanMessage>& out);
 
     // Builds the bulk OUT transfer of one frame for the given adapter channel

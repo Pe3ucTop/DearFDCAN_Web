@@ -8,6 +8,7 @@
 #include "can_protocol.h"
 #include "can_wire.h"
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -280,16 +281,30 @@ std::string g_replies[kMaxDevices];             // reply tokens not yet fetched 
 // (the worker stages every transmit message); bus load, text and error messages leave as event lines
 bool g_elmue_ts[kMaxDevices] = {};              // the channel runs with GS_DevFlagTimestamp (4 extra bytes per message)
 CanMessage g_echo[kMaxDevices][256];
+// The order the frames waiting for an echo were sent in: the adapter's FIFO sends them in that order, so once the echo of a frame
+// came, the frames sent before it whose echoes did not come never will (core_tx_forget_stale)
+uint32_t g_echo_seq[kMaxDevices][256] = {};
+uint32_t g_tx_seq[kMaxDevices] = {};            // sequence number of the last staged frame
+uint32_t g_echoed_seq[kMaxDevices] = {};        // the highest sequence number whose echo came
 std::string g_events[kMaxDevices];
 double g_sync_out[9] = {};
 std::vector<uint32_t> g_calibrations;           // PEAK calibration records of the transfer being parsed
 bool g_rx_gate[kMaxDevices];                    // false: frames of the adapter are parsed but dropped
+// Multi-channel gs_usb adapters in the legacy protocol: every channel comes through the endpoints of channel 0 and the frame says which
+// channel it belongs to. g_chan_slot[slot of channel 0][channel] is the device slot of that channel (kNoSlot: not opened, dropped).
+constexpr uint8_t kNoSlot = 0xFF;
+uint8_t g_chan_slot[kMaxDevices][kMaxChannels];
 double g_prev_chunk_ms[kMaxDevices] = {};       // arrival time of the previous chunk of the adapter
 constexpr size_t   kRepliesMax = 4096;
 constexpr double   kSpreadMaxGapMs = 100.0;     // frames of a chunk are spread over at most this long a gap
 uint8_t g_reply_out[kRepliesMax];
 size_t g_reply_out_len = 0;
-struct GateInit { GateInit() { for (bool& g : g_rx_gate) g = true; } } g_gate_init;
+struct GateInit {
+    GateInit() {
+        for (bool& g : g_rx_gate) g = true;
+        for (int d = 0; d < kMaxDevices; ++d) for (int c = 0; c < kMaxChannels; ++c) g_chan_slot[d][c] = c == 0 ? static_cast<uint8_t>(d) : kNoSlot;
+    }
+} g_gate_init;
 
 bool g_trace_enabled = true;
 bool g_force_publish = false;
@@ -396,13 +411,18 @@ EMSCRIPTEN_KEEPALIVE void core_process(int used) {
             if (g_protocol[dev] == PROTOCOL_GS_USB_ELMUE) {
                 CanMessage sent;
                 uint8_t marker = 0;
-                if (CanProtocolElmue::ParseTxFrame(g_stage + off, len, sent, marker) && marker != 0) g_echo[dev][marker] = sent;
+                if (CanProtocolElmue::ParseTxFrame(g_stage + off, len, sent, marker) && marker != 0) {
+                    g_echo[dev][marker] = sent;
+                    g_echo_seq[dev][marker] = ++g_tx_seq[dev];
+                }
             }
         } else if (dev < kMaxDevices) {
             g_parsed.clear();
             const bool serial = g_protocol[dev] == PROTOCOL_SLCAN;
             if (g_protocol[dev] == PROTOCOL_GS_USB_ELMUE) {
                 CanProtocolElmue::ParseRx(g_stage + off, len, g_elmue_ts[dev], g_parsed, &g_events[dev], g_echo[dev]);
+                for (const CanMessage& m : g_parsed)
+                    if (m.is_tx_echo && m.tx_marker != 0) g_echoed_seq[dev] = std::max(g_echoed_seq[dev], g_echo_seq[dev][m.tx_marker]);
                 if (g_events[dev].size() > kRepliesMax) g_events[dev].erase(0, g_events[dev].size() - kRepliesMax);
             } else if (g_protocol[dev] == PROTOCOL_PEAK_PCAN_FD) {
                 g_calibrations.clear();
@@ -415,6 +435,23 @@ EMSCRIPTEN_KEEPALIVE void core_process(int used) {
             } else {
                 CanProtocolHandler::ParseRx(g_protocol[dev], g_stage + off, len, g_parsed, g_stream[dev],
                                             serial ? &g_replies[dev] : nullptr);
+                if (g_protocol[dev] == PROTOCOL_GS_USB_CANDLELIGHT) {
+                    // legacy gs_usb: the channel byte (in m.dev) selects the device slot of the channel; frames of a channel that is not
+                    // open or whose gate is closed are dropped. Error frames become event lines of that slot as in the Elmue protocol
+                    // (bus state, error counters, the event log).
+                    size_t keep = 0;
+                    for (size_t i = 0; i < g_parsed.size(); ++i) {
+                        CanMessage& m = g_parsed[i];
+                        const uint8_t slot = m.dev < kMaxChannels ? g_chan_slot[dev][m.dev] : kNoSlot;
+                        if (slot >= kMaxDevices || !g_rx_gate[slot]) continue;
+                        m.dev = slot;
+                        if (m.is_error && m.payload.size() >= 8 && g_events[slot].size() < kRepliesMax)
+                            CanProtocolElmue::AppendErrorEvent(g_events[slot], m.id, m.payload.data());
+                        if (keep != i) g_parsed[keep] = m;
+                        ++keep;
+                    }
+                    g_parsed.resize(keep);
+                }
             }
             if (g_replies[dev].size() > kRepliesMax) g_replies[dev].erase(0, g_replies[dev].size() - kRepliesMax);
 
@@ -425,8 +462,9 @@ EMSCRIPTEN_KEEPALIVE void core_process(int used) {
             const bool spread = serial && n > 1 && prev > 0.0 && host_ms > prev && host_ms - prev <= kSpreadMaxGapMs;
             if (serial) g_prev_chunk_ms[dev] = host_ms;
             size_t k = 0;
+            const bool routed = g_protocol[dev] == PROTOCOL_GS_USB_CANDLELIGHT;     // m.dev is the slot of the frame's channel
             for (CanMessage& m : g_parsed) {
-                m.dev = dev;
+                if (!routed) m.dev = dev;
                 ++k;
                 if (serial && !g_rx_gate[dev]) continue;
                 OnFrame(m, spread ? prev + (host_ms - prev) * static_cast<double>(k) / static_cast<double>(n) : host_ms);
@@ -530,6 +568,7 @@ EMSCRIPTEN_KEEPALIVE void core_set_protocol(int dev, int protocol) {
     g_elmue_ts[dev] = false;
     g_events[dev].clear();
     for (CanMessage& e : g_echo[dev]) e = CanMessage();
+    g_tx_seq[dev] = g_echoed_seq[dev] = 0;
 }
 
 // A gs_usb adapter that runs in Elmue mode (call before the channel is started, instead of core_set_protocol):
@@ -549,10 +588,32 @@ EMSCRIPTEN_KEEPALIVE int core_tx_pending(int dev) {
     return n;
 }
 
+// Elmue: the bytes the frames waiting for their echo take in the adapter's transmit ring (firmware with tx_queue_bytes): 8 + the data
+// rounded up to 4, a remote frame 8 (ElmTxQueueCost)
+EMSCRIPTEN_KEEPALIVE int core_tx_pending_bytes(int dev) {
+    if (dev < 0 || dev >= kMaxDevices) return 0;
+    int n = 0;
+    for (const CanMessage& e : g_echo[dev]) {
+        if (e.is_tx_echo) n += e.is_rtr ? 8 : 8 + ((static_cast<int>(e.payload.size()) + 3) & ~3);
+    }
+    return n;
+}
+
 // Elmue: forget the frames that wait for an echo (the echoes are overdue and are taken as lost)
 EMSCRIPTEN_KEEPALIVE void core_tx_forget(int dev) {
     if (dev < 0 || dev >= kMaxDevices) return;
     for (CanMessage& e : g_echo[dev]) e = CanMessage();
+}
+
+// Elmue: forget only the frames sent before one whose echo already came (their echoes were lost: the adapter's FIFO keeps the order);
+// returns how many. The frames after the last echo still wait.
+EMSCRIPTEN_KEEPALIVE int core_tx_forget_stale(int dev) {
+    if (dev < 0 || dev >= kMaxDevices) return 0;
+    int n = 0;
+    for (int m = 1; m < 256; ++m) {
+        if (g_echo[dev][m].is_tx_echo && g_echo_seq[dev][m] < g_echoed_seq[dev]) { g_echo[dev][m] = CanMessage(); ++n; }
+    }
+    return n;
 }
 
 // One answer of GS_USB_BREQ_TIMESTAMP: the adapter clock (µs), the page time in the middle of the request
@@ -592,8 +653,16 @@ EMSCRIPTEN_KEEPALIVE int core_take_events(int dev) {
     return static_cast<int>(g_reply_out_len);
 }
 
+// Multi-channel gs_usb adapter in the legacy protocol: the frames of `channel` that arrive through the slot `dev` (the slot of channel 0)
+// belong to the slot `slot` (-1: drop them). Channel 0 always belongs to `dev`.
+EMSCRIPTEN_KEEPALIVE void core_set_channel_slot(int dev, int channel, int slot) {
+    if (dev < 0 || dev >= kMaxDevices || channel <= 0 || channel >= kMaxChannels) return;
+    g_chan_slot[dev][channel] = (slot >= 0 && slot < kMaxDevices) ? static_cast<uint8_t>(slot) : kNoSlot;
+}
+
 // SLCAN adapters: frames are dropped while the gate is closed (the replies of commands still come through, the
-// version request is answered before the CAN channel is started). USB adapters are gated by the worker.
+// version request is answered before the CAN channel is started). USB adapters are gated by the worker; legacy gs_usb adapters also
+// here, because the frames of several channels (slots) come through one of them.
 EMSCRIPTEN_KEEPALIVE void core_set_rx_enabled(int dev, int enable) {
     if (dev < 0 || dev >= kMaxDevices) return;
     g_rx_gate[dev] = enable != 0;

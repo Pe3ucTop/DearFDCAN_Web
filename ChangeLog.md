@@ -298,8 +298,120 @@ only when the view is not in order already (`SortUnlessSorted`: one pass over a 
 time descending. Measured throughput of the Benchmark was added to the README ("Measured transmit throughput"). Test: `test_app_ui` (`TestTableViews`).
 **The frame rate with the windows open was not measured.**
 
+**2026-11-13, CAN FD data phase: smallest prescaler** (`can_protocol_common.h`, `can_protocol.*`, `can_adapter.*`, `app_ui.*`; on hardware the Benchmark got no
+echo at all with the default bit rates 500k / 2M, but worked with 1M / 4M from the URL). The automatic timing searched for about 16 quanta, which at 160 MHz and
+2 Mbit/s gives a data prescaler of 5; the CANable firmware switches transmitter delay compensation on from about 2 Mbit/s (`can.c`: SSP offset below 64 clocks) whatever the prescaler, and TDC works only
+with a data prescaler of 1 or 2 (ISO 11898-1, 11.3.3), so no frame with BRS could be sent (4 Mbit/s happened to get prescaler 2). The data phase now takes the
+smallest prescaler that gives the exact rate within the limits (2 Mbit/s at 160 MHz: brp 2, 40 quanta); the nominal phase is unchanged. A gs_usb adapter that does
+not report its data limits gets those of the STM32 FDCAN (32 / 16 / 16 / 32) instead of the wide nominal ones. The Benchmark report now has a line for the sender
+and the receiver: device, MCU and board, firmware version, both bit rates with sample point, prescaler and quanta. Tests: `test_app_ui` (timings for 40...160 MHz).
+**Not run on hardware.**
+
+**2026-11-13, Benchmark: find the maximum; Elmue markers and lost echoes** (`benchmark.*`, `app_ui.*`, `usb_worker.js`, `can_core.cpp`, `can_protocol_elmue.*`,
+`can_adapter.cpp`). For checking firmware changes:
+- "Find the maximum" (`BenchSweep`): fixed-rate runs (3 s by default) from 1000 frames/s growing by 30 % while the loss stays within the limit (0.1 %), then four
+  halvings between the last rate that passed and the first that failed; at most what the bit rates allow. Optionally once each for 64, 32 and 16 FIFO slots. The
+  window shows every run and the result per slot count; "Copy result" adds the table.
+- Marker space: the Elmue markers (1..255) were counted by one counter for all adapters, and the worker staged every queued frame under its marker, with up to
+  4096 frames queued: under overload a new frame took the marker of one still waiting, whose echo was then lost ("echoes missing" partly came from this). Every
+  adapter now has its own counter, and the queue of an Elmue adapter holds at most 176 frames (176 + 64 in the FIFO < 255); more is dropped and counted.
+- Lost echoes: the core numbers the staged frames; when the FIFO looks full for 100 ms although later frames were echoed, the frames sent before the last echoed one
+  are given up (`core_tx_forget_stale`, `stats.txEchoLost`) instead of waiting 1 s for all (the 1005 ms gaps seen on the G0B1). Echoes that never come at all (no bus
+  partner) still take the 1 s path.
+- The bit timing editor warns when a data prescaler above 2 is set by hand at a rate where the CANable firmware uses delay compensation.
+Tests: `test_benchmark` (sweep against a model adapter), `test_app_ui` (a sweep step), `test_workers` (lost echoes, queue cap; 37). **Not run on hardware.**
+
+**2026-11-13, Benchmark: reused IDs** (`app_ui.cpp`, `benchmark.*`; a sweep of 18 runs gave "received 74726 of 71550 sent", "longest gap 168077 ms" and rates above
+the offered one). The runs took their IDs from 16 values only and assumed the table rows of an ID start at zero; after 16 runs the rows of an earlier run were
+counted again. The runs now step through the ID space above the first ID in steps of 8 (about 95 runs for 11 bit IDs from 0x500), and the counts the rows of the
+run's IDs already have are taken as the base; a reused receiver row reports its longest gap as not known. Test: `test_app_ui` (wrapped IDs). The sweep and the
+max-mode result of that session are not valid.
+
+**2026-11-13, Elmue markers given by the worker** (`usb_worker.js`; after the fix of the IDs: a 3553 frames/s run lost 42 frames and the worker dropped 42). The
+queue limit of 176 frames (above) dropped the bursts the page sends after a slow frame (up to 100 ms of frames at once, 480 at 4800 frames/s), so the sweep
+measured the queue, not the adapter. The worker now writes the marker into the message when it sends it (`stampTx`, in `planTx`) and stages the frame for the core
+only then: only the frames on the wire (at most the FIFO) hold a marker, the queue is 4096 again, and a frame sent again after a stall keeps its marker. The core's
+pending count is now the frames on the wire directly. Tests: `test_workers` (the worker's markers, a 400 frame burst drops nothing; 39).
+Hardware result after it (G431 to G431, 1M / 4M, 8 bytes): 11.2 / 8.5 / 5.4 kframes/s without losses with 64 / 32 / 16 FIFO slots (README). The sweep table
+now has a "dropped" column (frames the worker's queue dropped: the page offered more than the adapter took).
+
+**2026-11-14, Benchmark without tx echoes; window series** (`benchmark.*`, `app_ui.*`, `usb_worker.js`, `webusb_bridge.*`). The firmware sends no echo for
+marker 0 (`can.c`), so a run can go without echoes when a receiver counts the frames: message `tx_fifo` got `noEcho` (the worker writes marker 0, stages nothing,
+does not count the FIFO; a blob is at most the slots), `WebUsbBridge::SetTxMode` replaces `SetTxFifoSlots`. A single run has the checkbox "Without tx echoes"
+(refused without a receiver or for a sender not in the Elmue protocol); "Find the maximum" can repeat every FIFO variant without echoes and then make one
+echo-paced run per window (50, 100, 150, 200). The sweep table has a "mode" column (echo, no echo, w <window>). Without echoes the report has no "echoes
+missing" / "sent without an echo". Tests: `test_benchmark` (variants and windows), `test_app_ui` (refusals, the worker told, reset), `test_workers` (marker 0,
+blob size; 41). **Not run on hardware.**
+
+**2026-11-14, echo-paced window freed by sequence numbers** (`benchmark.*`, `app_ui.cpp`; a run without echoes reached 3.1 kframes/s with 98 of 150 frames
+"waiting" on average). The window counted sent minus done frames, so every lost frame (rejected by the adapter, dropped, echo missing) kept its place for the
+rest of the run. The test frames carry a sequence number and the frames of one ID reach the bus in order, so the newest sequence number in the sender's echo row
+or the receiver's row now marks everything before it as done (`BenchCounters::echo_seq / rx_seq`, `TxBenchmark::Due(now, counters)`); a row reused from an
+earlier run counts only once a frame of this run arrived. Test: `test_benchmark` (`TestWindowBySequence`).
+
 ## Verified overall
 
 The CAN core, frame parser and URL parsing were unit-tested natively (ASan/UBSan) and the worker was exercised against mock devices with the
 real core module in Node; the single-file Blob-Worker and the `-O2` page were confirmed on hardware with one adapter. Throughput numbers and the
 accuracy of hardware timestamps were not measured.
+
+**2026-11-14, CANable firmware with a transmit ring** (`can_protocol_elmue.*`, `can_adapter.*`, `can_core.cpp`, `usb_worker.js`, `webusb_io.js`, `benchmark.*`, `app_ui.*`)
+- Board info is read with 60 bytes: a firmware with a transmit ring adds `TxQueueBytes` (56 bytes = the older firmware, a queue of 64 frames). It goes to the worker with the `rx` message (`txQueueBytes`) and is shown in the adapter info and the benchmark report.
+- The worker's transmit window counts bytes for such a firmware: 8 + the data rounded up to 4 per frame (`ElmTxQueueCost`, `core_tx_pending_bytes`), up to `TxQueueBytes − 72`, and at most 250 frames waiting for an echo (the marker space). The older firmware keeps the window of 64 frames.
+- TX blobs are at most 255 frames and 2047 bytes; without echoes a blob is no longer limited to 64 frames on a ring firmware (its NAK paces the transfers).
+- `tx_fifo slots` is a frame limit on top of the adapter's queue, 0 = no limit (the default, and what the benchmark restores at the end).
+- The time the transmit transfers take until the adapter accepts them (a full ring answers NAK) is measured (`stats.txOutMs`, `txOutMaxMs`) and reported by the benchmark as average / longest transfer, not as an error.
+- Benchmark: "frames on the adapter at most" (0 = its queue) replaces "FIFO slots"; the sweep compares the whole ring with 64 and 32 frames (older firmware: the queue with 32 and 16); the report says how many frames of the run's size the queue holds.
+
+**2026-11-15, benchmark: keep the worker's queue full** (`usb_worker.js`, `webusb_bridge.*`, `benchmark.*`, `app_ui.*`)
+- The worker posts its transmit counters (`txq`: frames taken onto the wire, frames dropped) with every display frame when they changed; the page keeps them in `UsbDeviceStats::tx_taken` / `tx_queue_dropped`.
+- New pacing of "as fast as possible" (the default): the page keeps `queue_fill` frames (default 1000, at most 3000) waiting in the worker's queue, so the worker's gate (ring, echoes) and the adapter's NAK set the rate, not the page's round trip of about 28 ms. The rate counts what had arrived when the time was over (the queue drains afterwards). The window of echoes stays as the other choice.
+- "Find the maximum" can end with such a run, and one without echoes when that variant is chosen (`SweepConfig::fill`, mode "fill" / "fill ne" in the table).
+
+**2026-11-15, several TX blobs in flight** (`usb_worker.js`, `webusb_bridge.*`, `benchmark.*`, `app_ui.*`)
+- `tx_fifo` takes `inflight` (1..4, 0 = 1): how many TX blob transfers the worker has on the way at once. With one, the next blob leaves only after the browser reported the previous one done, and a late report (36 ms gaps on the bus with the queue full) leaves the adapter without frames; with more the next blob already waits at the USB host. The room on the adapter counts the frames of every blob on the way (their markers are given when the blob is built), and bulk OUT keeps the order. A changed mode pumps the queue at once.
+- Benchmark: "USB transfers in flight" (back to 1 after the run, shown in the report); "find the maximum" ends with queue-full runs with 1, 2 and 3 transfers in flight (mode "fill x2" ...), also without echoes when that variant is chosen.
+
+**2026-11-20, CANable firmware 0x261119, legacy error frames, blocks** (`can_protocol_gsusb.cpp`, `can_protocol_elmue.*`, `can_core.cpp`, `can_adapter.cpp`, `usb_worker.js`, `app_ui.*`, `tests/`, `Makefile`, `BLOCKS.md`)
+- Legacy gs_usb: an error frame (`CAN_ERR_FLAG` 0x20000000 in the ID) was shown as a data frame with an 11 bit ID. It is now the adapter's error report (`is_error`, error classes in the ID, 8 detail bytes), never an echo, and the core makes an event line of it as for the Elmue protocol: bus state, error counters and the event log work for legacy adapters too. Firmware 0x261119 of the CANable 2.5 reports a transmit frame it discards (Tx timeout, bus off, CAN FD in a classic channel) this way in the legacy protocol and no longer sends a fake echo for it.
+- The legacy echo is the "fake echo" of the candleLight firmware: sent when the adapter stored the frame, not when it was on the bus. The benchmark says so in the report for a legacy sender (and recommends a receiver).
+- An Elmue adapter with firmware older than 0x261119 and without a transmit ring gets a notice recommending the update (`ELM_FIRMWARE_RECOMMENDED`).
+- The benchmark window's result table and lines no longer speak of FIFO slots (frames on the adapter, "all").
+- `BLOCKS.md`: the four blocks (WebUSB, WebSerial, CAN device drivers, GUI) with files, interfaces, tests and open items; the tests have CTest labels and `make test BLOCK=webusb|webserial|drivers|gui` runs one block.
+
+**2026-11-20, multi-channel adapters** (`can_protocol_common.h`, `can_protocol_gsusb.*`, `can_core.cpp`, `can_adapter.*`, `webusb_io.js`, `usb_worker.js`, `webusb_bridge.*`, `app_ui.*`, `tests/`)
+- Every CAN channel of a gs_usb adapter is a device slot of its own (`kMaxChannels` = 4). When `DEVICE_CONFIG` of channel 0 reports `icount` > 0, the page opens the further channels (`WebUsbBridge::OpenChannel`, JS `js_webusb_open_channel`: the slot the channel had before or a free one); they are labelled "ch N", closed with channel 0 and removed with it, and take the protocol choice (Elmue or legacy) of the adapter.
+- The driver addresses its channel: `wValue` of every request and, in the legacy protocol, the channel byte of the frames (`AdapterState::channel`).
+- Worker: a further channel is a `GsUsbDevice` on the `USBDevice` of channel 0 (`openDevice({device, shared: true})` of `webusb-io`, new: claims only its own interface, closing releases it). In the Elmue protocol it uses its own interface (CANable 2.5: 0, 2, 3) and endpoints; in the legacy protocol it sends through channel 0's OUT endpoint, and channel 0's receive transfers carry its frames, which are staged while any channel of the adapter runs.
+- Core: the legacy gs_usb parser reports the frame's channel byte; `core_set_channel_slot(dev, channel, slot)` maps it to the slot of the channel, frames of a channel without a slot or with a closed gate are dropped, error frames become event lines of their channel's slot. The worker now sets the core's gate for USB slots too.
+- Tests: the routing in the core (`test_elmue`), both kinds of further channels in the real worker (`test_workers.js`: own interface and endpoints in Elmue, channel byte in legacy, closing with channel 0), the slots, requests and removal in the UI (`test_app_ui`).
+
+**2026-11-20, device numbers like a USB hub** (`app_ui.*`, `can_adapter.*`, `usb_worker.js`, `webusb_bridge.cpp`, `tests/test_app_ui.cpp`)
+- The user sees adapter numbers, not slots: an adapter gets the smallest number no other adapter has when it is added (`DeviceSlot::dev_no`), its channels share it and are shown as `N.C` (`DevName`); a single-channel adapter stays `N`. Used everywhere a device is named: labels and device combos, the Dev columns of the receive table, the trace, the periodic jobs and the history (sorted by adapter, then channel: `DevOrder`), the event log, notices (`IAdapterListener::OnNotice(dev, text)`), window titles and the benchmark report. A removed adapter's rows keep its name.
+- Devices window: one row per adapter with the USB / serial description, the connection and Connect / Disconnect / Remove, then one row per channel (`N.C`) with its CAN state and Start / Stop. The information pane shows the adapter's description (adapter, serial, VID:PID, USB, firmware, clock, channels, features, board) once, from its first channel, and then the selected channel (state, endpoints, transfers, errors, TX queue, protocol mode, bus, clock sync).
+- The messages of the bridge and the worker no longer name slot numbers.
+
+**2026-12-15, CANable firmware 0x261213** (`can_protocol_elmue.*`, `can_protocol_gsusb.cpp`, `can_adapter.*`, `usb_worker.js`, `app_ui.*`, `tests/`)
+- Protocol constants of the firmware: requests 24..28 (pins, flash, time sync proposal), `ELM_BREQ_LAST` = 31 (29..31 reserved), `MKB_BREQ_RECOVER_BUS_OFF` = 32; mode flags `ELM_FEATURE_STREAM_USB` (bit 17, unused) and `MKB_FEATURE_MANUAL_RECOVER` (bit 18); the legacy-only error classes; `ElmPinStatus`, `ElmPinOp`, `ElmPinId(port, pin)` (0x10..0x7F) and `BuildPinStatus` for the GPIO pins of developer boards (no user interface yet).
+- Legacy error frames: the firmware sets 0x200 as SocketCAN's `CAN_ERR_CNT` (error counters valid), not as a CRC error any more; the parser drops the classes that only repeat the data bytes (0x004, 0x008, 0x010, 0x200), so the ID has the Elmue meaning. A legacy report of firmware before 0x261213 shows no CRC error.
+- Bus off recovery: the firmware leaves bus off by itself after 100 ms and reports "controller restarted" (0x100), the bus state becomes active. The channel option "Auto bus off recovery" (adapters with `MKB_FEATURE_MANUAL_RECOVER`, default on) starts the channel with the manual flag when it is off; a "Recover" button sends the request while the channel is bus off. Without the feature a bus off gets a notice that the channel must be restarted.
+- The firmware drops the frames waiting in its transmit queue at the recovery without echoes: the worker frees the echo window at a bus off or restart report at once (counted as lost echoes) instead of after 1 s.
+- Firmware 0x261213 stalls a control request whose data it rejects (bit timing, a start without a bit rate): in the Elmue start the feedback read after the stalled step names the reason ("the adapter rejected the bit timing: baud rate not set"); a legacy start that is stalled gets a notice.
+- The bus state, error counters and last error are shown for legacy adapters too.
+
+**2026-12-15, GUI split and workspace** (`app_ui.*`, `apps/dearfdcan_web/ui/`, `CMakeLists.txt`, `Makefile`, `tests/`)
+- Dear ImGui is in `libs/imgui` (v1.93.0, a git submodule) instead of a path outside the project.
+- `app_ui.cpp` (2700 lines) is split into one file per window in `apps/dearfdcan_web/ui/` (see BLOCKS.md); `app_ui.cpp` keeps the slots, the adapters' events, transmitting, the menu bar and the layout.
+- The workspace has three windows: RX, RX statistics, TX history. They are placed once and then stay where the user puts them (View > "Tile ..." brings back the tiling with the browser window).
+- The three windows (and the periodic jobs) share one table: Time, Dev, Dir, CAN ID, Type, DLC, Len, Count, Cycle, Data, Info, with the same sorting and context menu (use as template, copy data; send again / remove, pause / resume / send once for the TX rows).
+- View > Time format: relative seconds, Unix epoch or local "yyyy-mm-dd hh:mm:ss.uuuuuu", all with microseconds.
+- Devices menu: add a USB device, add a serial port (with its baud rate), start / stop all channels, the Devices window. The Devices window has only the table (also a right-click menu to add); a device's information and settings are in its own window ("Settings", or a click on the selected row).
+- Sending: TX > Send message... opens the composer at the mouse; a click on the selected row of any table (or a double click, or "Use as template") opens it with that frame. "Send periodically" adds a periodic job to the TX history.
+
+**2026-12-15, device table, Dev column, GPIO pins** (`apps/dearfdcan_web/ui/`, `app_ui.*`, `can_adapter.*`, `can_protocol_elmue.*`, `webusb_bridge.*`, `usb_worker.js`, `tests/`)
+- The device table is fixed right under the menu bar, the width of the page and as high as its rows; the other windows are kept below it. Columns: number, adapter, serial, state, settings, actions. The settings are a table in the cell (protocol, nominal and data bit rate with sample point, FD, listen-only / loopback, HW timestamps, auto bus off recovery, termination): editable while the channel is stopped (a changed rate is calculated at once), text while it runs, with the bus state and load (and "Recover" for a manual recovery). The details stay in the device's window ("...").
+- The Dev column of the frame tables and the device filters appear only once a second channel was started (`AppUI::UpdateDevColumn`: the slots whose channel was ever open; adding or connecting an adapter alone does not count), and then stay until the page is reloaded.
+- GPIO pins (firmware 0x261213, Elmue protocol): a section of the device's window. Pins of ports A..G as output low / high or input (no pull, pull-down, pull-up), toggle, read once or every 0.5 s, remove; the adapter's verdict per pin (e.g. "invalid parameter" for the pins of CAN, LEDs, USB); the BOOT0 state and, after a confirmation, disabling it. Not offered for older firmware, other adapters, or while a channel of the adapter runs the legacy protocol (the firmware then refuses them).
+- Driver: `CanAdapter::SetPin / ReadPin / PinsUnavailable`, `AdapterState::pins`. Every pin request is followed by `ELM_BREQ_GET_LAST_ERROR`; the requests carry ids (`0x1000 | step << 8 | pin`) so the answers need no queue.
+- Transport: a control IN can carry an id like a control OUT (`ITransport::ControlIn(..., id)`, worker message `ctrl_in` with `id`); its answer carries the id, and a request with an id that fails (stall, timeout) is answered with no data instead of not at all.
+

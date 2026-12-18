@@ -38,8 +38,8 @@ std::vector<uint8_t> CanProtocolHandler::BuildTx(CanProtocolType type, const Can
 }
 
 bool CanProtocolHandler::AutoCalculateBittiming(uint32_t fclk_hz, uint32_t target_bitrate_bps, float sample_point_pct,
-                                                const CanBitTimingLimits& limits, CanBittiming& out_bt) {
-    return CanProtocolUtils::AutoCalculateBittiming(fclk_hz, target_bitrate_bps, sample_point_pct, limits, out_bt);
+                                                const CanBitTimingLimits& limits, CanBittiming& out_bt, bool prefer_low_brp) {
+    return CanProtocolUtils::AutoCalculateBittiming(fclk_hz, target_bitrate_bps, sample_point_pct, limits, out_bt, prefer_low_brp);
 }
 
 std::vector<CanMessage> CanProtocolHandler::ParseRxBuffer(const uint8_t* buffer, int length) {

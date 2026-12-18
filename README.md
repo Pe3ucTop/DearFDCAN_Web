@@ -25,24 +25,57 @@ available in Firefox/Safari) and talks to the adapter directly, no driver or nat
 - **Serial SLCAN adapters** through Web Serial (**Add Serial Port**): the CANable 2.5 firmware dialect (CAN FD, exact bit timing from the
   adapter's own limits, listen-only and loopback modes) and classic Lawicel adapters (fixed bit rates, no FD); the dialect is detected with
   the `V` command or chosen by hand. USB and serial adapters can be mixed.
-- **Several adapters at once** (up to 8). Every adapter gets a device number (1..8) and its own bit timing, mode and statistics;
-  frames of all adapters are received simultaneously.
-- **Devices window**: add / connect / disconnect / remove adapters, state of each one (Connecting, Connected, BUS ON, Disconnected),
-  start and stop the CAN channel per adapter or for all, and an information pane with adapter name, manufacturer, serial number,
-  VID:PID, USB and device revision, firmware / hardware version, CAN channel count, CAN clock, feature flags, endpoints and USB counters.
-- **Receive Table by ID**: one row per device and ID with count, cycle time (min/max kept internally), changed bytes highlighted,
-  sortable columns, `Dev` column and a device filter.
-- **Receive Trace**: chronological list with `Dev` column, filter by ID and by device, pause, auto-scroll.
-- **Benchmark** (View menu, "7. Benchmark"): a transmit stress test. One adapter (the sender) sends numbered frames with IDs of their own, as fast as its
+- **Several adapters at once** (up to 8 CAN channels in all). Every adapter gets a device number (1, 2, ...: the smallest free one when it is
+  added, kept while it is there), and every channel its own bit timing, mode and statistics; frames of all adapters are received simultaneously.
+- **Multi-channel gs_usb adapters** (e.g. CANable 2.5 boards with 2 or 3 CAN ports, candleLight boards with several channels): the
+  channels are numbered under their adapter like the ports of a USB hub, `N.1`, `N.2`, ... (a single-channel adapter is just `N`), in the
+  Devices window, the tables, the trace, the transmit lists, the event log and the benchmark report. The Devices window has one row per
+  adapter with its USB / serial description and connection, and a row per channel below it with the CAN state and Start / Stop; the
+  information pane shows the adapter's description once and then the selected channel. The further channels are opened automatically
+  after the first, closed and removed with the adapter, and have their own bit timing, start / stop, statistics and rows. In the Elmue protocol each channel has its own USB interface and
+  endpoints; in the gs_usb protocol all channels share the endpoints of the first and the frames are told apart by their channel byte. The
+  protocol choice is the adapter's (all its channels switch together). PEAK adapters with several ports are not supported.
+- **Devices menu**: add a USB adapter or a serial port, start / stop all channels. The **device table** sits right under the menu bar,
+  one row per adapter and per channel: number, adapter, serial number, state, and its **settings** in a table of their own (protocol, nominal
+  and data bit rate with sample point, CAN FD, listen-only / loopback, timestamps, bus off recovery, termination). They can be changed while
+  the channel is stopped; while it runs they are shown as text, with the bus state and load. Connect / Disconnect / Start / Stop / remove
+  in the row. **...** (or a click on the selected row) opens the device's own window: adapter name, manufacturer, serial number, VID:PID,
+  USB and device revision, firmware / hardware version, CAN channel count, CAN clock, feature flags, endpoints, USB counters, the bit timing
+  details (prescaler, segments), the hardware filters and the GPIO pins.
+- **GPIO pins** (CANable 2.5 firmware 0x261213, Elmue protocol): pins of developer boards as output low / high or input without pull,
+  with pull-down or pull-up, their level (read once or every 0.5 s), the adapter's reason when it refuses a pin (CAN, LED, termination,
+  USB, SWD, quartz and reset pins); the state of the BOOT0 pin and, with a confirmation, disabling it (option bytes).
+- **Workspace**: three windows, **RX** (every frame in order: filter by ID and by device, pause, auto-scroll), **RX statistics** (one row per
+  device and ID with count, cycle time, changed bytes highlighted) and **TX history** (the sent frames and the periodic jobs). They have the same
+  columns (Time, Dev, Dir, CAN ID, Type, DLC, Len, Count, Cycle, Data, Info) and sorting; the Dev column (and the device filters) appear
+  once a second channel was started (with one running channel they are hidden), and then stay until the page is reloaded. The windows are placed once and stay where they are put
+  (View > Tile ... makes them follow the browser window).
+- **Time format** (View menu): seconds since the page was loaded, Unix epoch, or local date and time `yyyy-mm-dd hh:mm:ss.uuuuuu`.
+- **Sending**: TX > **Send message...** opens the composer at the mouse; a click on the selected row of any table (or a double click, or
+  "Use as template" in its right-click menu) opens it with that frame as the template. Single frames, bursts with a counting byte, periodic jobs.
+- **Benchmark** (View menu): a transmit stress test. One adapter (the sender) sends numbered frames with IDs of their own, as fast as its
   tx echoes allow (at most the chosen number of frames waiting for their echo) or at a fixed rate; an optional second adapter on the same bus (the
   receiver) counts what arrives. The result: frames sent / echoed, frames per second, payload rate, the share of what the bit rates allow
   (computed from the frame length, no stuff bits), frames lost, the longest gap at the receiver, transmit errors; **Copy result** puts it on the clipboard.
   With one adapter only the echoes are counted (the adapter says the frame was on the bus, not that anyone acknowledged it).
   With a receiver, "lost" means frames that never arrived and "echoes missing" frames that arrived without an echo (adapters drop echoes under load);
-  the as-fast-as-possible mode then also counts the receiver's frames as done. The as-fast-as-possible rate is limited by how often the page feeds the
-  sender (window x about 30 per second at 60 fps); a fixed rate does not depend on that. "Adapter FIFO slots" limits how much of the 64-slot transmit FIFO
-  of a gs_usb (Elmue) adapter the worker fills during the run.
-- **Event log** (View menu, "6. Event log"): connections, BUS ON/OFF, device losses with the reason, warnings and errors of the USB transport.
+  the as-fast-as-possible mode then also counts the receiver's frames as done. As fast as possible has two pacings: **keep the worker's queue full**
+  (the default: the page keeps e.g. 1000 frames waiting in the worker, which hands them to the adapter as fast as it takes them, so the rate is the
+  adapter's in one run; the worker reports how many frames it took about 60 times a second), or a **window of echoes** (no more frames than the window
+  wait for an echo; the page refills it once per display frame, so the rate is about window / the page's round trip); a fixed rate does not depend on either. The worker fills the transmit queue of a gs_usb (Elmue) adapter only as far as it has room:
+  64 frames, or with a firmware that reports a transmit ring in its board info (`TxQueueBytes`) by bytes (8 + the data rounded up to 4 per frame,
+  72 bytes kept free, at most 250 frames); "Frames on the adapter at most" limits it further for a run (0 = no limit).
+  "USB transfers in flight" (1..4) lets the worker send the next TX blob before the browser reported the previous one done, so a late report
+  does not leave the adapter without frames; "find the maximum" can end with queue-full runs with 1, 2 and 3 transfers in flight. **Find the maximum** runs fixed-rate tests of a few seconds that grow by 30 % while
+  nothing is lost, then halve the interval to the first rate with losses; the result is the highest rate the sender takes without losses (optionally
+  once each for the whole queue and fewer frames: 64 and 32 with a ring, else 32 and 16), with a table of all runs (rate, frames on the bus, loss,
+  missing echoes, queue full time, frames per transfer, how long a USB transfer took on average and at most)
+  for comparing firmware builds; optionally every variant again without tx echoes, and then echo-paced runs with windows 50, 100, 150 and 200.
+  **Without tx echoes** (gs_usb in the Elmue protocol, a receiver needed): the frames go with marker 0, so the adapter sends no echo; the worker
+  then cannot count the adapter's queue, a blob holds at most 64 frames (255 with a ring), and the firmware's own back pressure decides the rest:
+  a ring firmware keeps a transfer waiting (NAK) until its frames fit, which the report shows as transfer time, not as an error.
+  The report names both adapters with MCU, board, firmware version and bit timing (prescaler and quanta).
+- **Event log** (View menu): connections, BUS ON/OFF, device losses with the reason, warnings and errors of the USB transport.
   It is kept in the browser's `localStorage` (600 lines), so the lines of the previous session can be read after a reload; **Copy all**
   puts the text on the clipboard.
 - **Transmit**: composer, burst, periodic jobs with optional auto-increment byte, history of sent frames; the target is one
@@ -94,7 +127,7 @@ available in Firefox/Safari) and talks to the adapter directly, no driver or nat
 | What | Tested with |
 |---|---|
 | Emscripten SDK | 6.0.10 (`emsdk-exec.sh` sources `/opt/Emscripten_SDK/emsdk_env.sh`, adjust the path for your machine) |
-| Dear ImGui | 1.93.0, sources in `IMGUI_DIR` (default `/Src_Libs/imgui`, see `Makefile`) |
+| Dear ImGui | 1.93.0, git submodule `libs/imgui` (tag v1.93.0); another copy with `IMGUI_DIR` (see `Makefile`) |
 | CMake | 3.20 or newer (3.28 used); GNU make 4.3 for the `Makefile` front-end |
 | Python 3 | 3.12 (standard library only, used by `pack_worker.py`) |
 | Browser | Chromium-based (Chrome/Edge) with WebUSB / Web Serial, served over `https://` or `http://localhost` |
@@ -139,12 +172,12 @@ Do not rely on `file://`. If the page has a Content-Security-Policy, it must all
 
 ## Usage
 
-1. Open the page and press **Add Device** in the **Devices & Bit-Timing Setup** window, pick an adapter in the browser dialog.
+1. Open the page and choose **Devices > Add USB device...** (or **Add serial port**), pick an adapter in the browser dialog.
    Repeat for every further adapter (up to 8); each gets the next free device number.
-2. Select an adapter in the list to see its information and to adjust its bit timing (FD, loopback and listen-only switches are there too),
-   then press **Start** in its row (or **Start All**). The channel counts as open only after the adapter acknowledged the mode request.
-3. Watch the **Receive Table** and **Trace** (the `Dev` column and the device filter tell the adapters apart; hover a device number to see
-   which adapter it is). Pick the target of a transmission with **Send via** in the **Transmit** window.
+2. Set the bit rates and switches in the adapter's row of the device table (**...** opens the details), then press **Start** in its row
+   (or **Devices > Start all channels**). The channel counts as open only after the adapter acknowledged the mode request.
+3. Watch **RX** and **RX statistics** (the `Dev` column and the device filter tell the adapters apart; hover a device number to see
+   which adapter it is). **TX > Send message...** (or a click on a selected frame) opens the composer; pick the target with **Send via**.
 
 An adapter that was unplugged or disconnected stays in the list as *Disconnected*; **Connect** reopens it without the browser dialog,
 **Remove** forgets it and frees its number. Picking an adapter in the dialog that already has a number reconnects that slot.
@@ -174,6 +207,8 @@ Defaults: 500 kbit/s at 87.5 % nominal, 2000 kbit/s at 75 % data. The bit rate i
 ## Source layout
 
 The project is split into libraries (`libs/`) and the monitor that uses them (`apps/dearfdcan_web/`); the reasons and the plan are in `DECISIONS.md`.
+For work it is divided into four blocks (WebUSB, WebSerial, CAN device drivers, GUI) with their files, interfaces, tests (`make test BLOCK=…`)
+and open items in `BLOCKS.md`.
 Layers, from the bottom: `emscripten-webserial` (transport, stand-alone) · `can-core` (types) → `can-protocols` (what the adapters speak) →
 `can-engine` (the worker core) and `can-adapters` (one driver per adapter) · the monitor. The CAN libraries have no browser code and are
 unit-tested natively.
@@ -184,7 +219,8 @@ unit-tested natively.
 | `libs/browser-clipboard/browser_clipboard.js` | The browser's clipboard for Dear ImGui (Emscripten's GLFW has none): the text of `paste` events, `writeText` with an `execCommand` fallback, a refused text waits for the next click / key press or `copy` event; test `tests/test_browser_clipboard.js` (mock browser) |
 | `apps/dearfdcan_web/clipboard.cpp/.h` | Gives ImGui that clipboard (`Platform_Set/GetClipboardTextFn`) and the text next to the Copy buttons ("Copied" / "click again") |
 | `apps/dearfdcan_web/benchmark.cpp/.h` | The logic of the Benchmark window (pacing by tx echoes or a fixed rate, bus time of a frame, evaluation); `tests/test_benchmark.cpp` |
-| `apps/dearfdcan_web/app_ui.cpp/.h` | All windows, adapter slots (`DeviceSlot`: the adapter's state and the user's settings, plus its driver), snapshot ingestion, URL parameters |
+| `apps/dearfdcan_web/ui/` | One file per window and the shared frame table (`ui/ui_sources.cmake` lists them) |
+| `apps/dearfdcan_web/app_ui.cpp/.h` | Menu bar and layout, adapter slots (`DeviceSlot`: the adapter's state and the user's settings, plus its driver), snapshot ingestion, URL parameters |
 | `libs/can-adapters/can_adapter.cpp/.h` | Adapter drivers (gs_usb with Elmue, PEAK, SLCAN) over the `ITransport` interface: capabilities, start / stop sequences and their acknowledgements, bit-timing limits, transmit frames, bus reports; no UI and no Emscripten code |
 | `apps/dearfdcan_web/url_params.h` | Parsing of the URL parameter values |
 | `apps/dearfdcan_web/webusb_bridge.cpp/.h` | Page side of the worker link (EM_JS): device slots, device events, snapshot validation, per-adapter statistics |
@@ -244,6 +280,36 @@ closed, 10 s runs, 60 fps page, all three adapters BUS ON. The bit rates allow 1
 | G431 | fixed rate | 10000 / 15000 | 9.1 / 11.9 kframes/s | 9 % / 21 % | up to 13.2 kframes/s with 32 FIFO slots |
 | G431, 64 bytes, 29 bit ID, no BRS | as fast as possible | - | 1.6 kframes/s | 0 | 95 % of what the bit rates allow: the bus is the limit |
 | G431, 64 bytes, BRS | as fast as possible | - | 4.6 kframes/s | 0 | 85 % of what the bit rates allow |
+
+"Find the maximum" (2026-11-13, worker markers): G431 to G431 (WeAct Studio v2, Elmue firmware 0x261001), 1M / 4M, 8 data bytes FD + BRS, 3 s runs, at most
+0.1 % lost: **11.2 kframes/s with 64 FIFO slots, 8.5 with 32, 5.4 with 16** (58 % of the bit rates' 19.3 kframes/s with 64). The adapter's FIFO was never
+full, one TX blob is in flight at a time, and the blob carries at most the free slots: the rate is about slots / (time of one USB transfer and its echoes),
+so a deeper FIFO, or more than one blob in flight, is what would raise it. Above the maximum the frames the adapter cannot take pile up in the worker's queue
+and are dropped. Echoes missing: up to 43 in 33 k frames. 64 data bytes, echo paced (window 150): 3.3 kframes/s, 61 % of the bit rates' maximum, nothing lost.
+
+Second pair (2026-11-14, the other G431 board as sender, same settings), "find the maximum" with all variants:
+
+| Variant | Without losses | Above it |
+|---|---|---|
+| tx echoes, 64 / 32 / 16 FIFO slots | **15.9** / 13.8 / 8.0 kframes/s (82 % of the bit rates' maximum with 64) | the losses are the frames the worker's queue dropped: the adapter lost none |
+| without tx echoes, 64 / 32 / 16 slots | 4.6 / 7.2 / 7.3 kframes/s | losses with nothing dropped: the adapter drops whole blobs that do not fit its FIFO (no back pressure), the more slots a blob may hold the sooner |
+| echo paced, window 50 / 100 / 150 / 200 | 2.4 / 4.4 / 5.9 / 7.3 kframes/s | rate = window x about 36 per second: the page's loop |
+
+Without echoes the worker cannot know how full the FIFO is, so this mode shows whether the firmware holds the host back (NAK on the OUT endpoint)
+instead of dropping: with such a firmware it should reach the rates of the echo mode. Echoes missing: up to 129 in about 48 k frames near the maximum.
+
+Firmware with a transmit ring (2026-11-14, `4dd3b53-dirty`, 8192 bytes ring, both G431 WeAct Studio v2, same settings, 3 s runs):
+
+| Variant | Without losses | Above it |
+|---|---|---|
+| tx echoes, whole ring / 64 / 32 frames | **16.4** / 11.8 / 9.1 kframes/s (85 % of the bit rates' maximum with the ring) | lost = dropped by the worker's queue: the adapters lost none |
+| without tx echoes, whole ring / 64 / 32 frames | 15.6 / 16.1 / 15.9 kframes/s | 0.1-0.5 % lost with nothing dropped above about 15.8 kframes/s: lost between the sender and the receiver |
+| echo paced, window 50 / 100 / 150 / 200 | 2.3 / 4.3 / 5.5 / 7.1 kframes/s | rate = window / the page's round trip (about 28 ms) |
+
+Without echoes the NAK of the ring firmware replaces the dropped blobs of the older firmware (4.6-7.3 kframes/s with losses before). With echoes
+the rate is about frames per transfer / time of one transfer (one blob in flight): 13.4 / 1.6 ms = 8.4k with 32, 25 / 2.2 ms = 11.5k with 64,
+65 / 4.0 ms = 16.3k with the ring. A transfer took about the bus time of its frames plus 0.4 ms, although the ring was never full from the host's view.
+Echoes missing: up to 77 in about 50 k frames near the maximum.
 
 What the runs showed:
 

@@ -35,10 +35,17 @@ const TX_INFLIGHT = 4;              // concurrent transferOut per adapter; set t
 const TX_QUEUE_MAX = 4096;
 const TX_STALL_RETRIES = 3;         // a transfer the adapter stalls is sent again this many times before its frames are given up
 const TX_BLOB_INFLIGHT = 1;         // with TX blobs one transfer at a time: frames queue up meanwhile and the next blob carries all of them
+const TX_BLOB_INFLIGHT_MAX = 4;     // the page may allow more (message tx_fifo): the next blob already waits while the adapter takes one
 const ELM_TX_FRAME = 10, ELM_TX_BLOB = 16;      // message types of the Elmue protocol (can_protocol_elmue.h)
-const ELM_MAX_BLOB = 2048;                      // biggest transfer of the protocol
-const ELM_TX_FIFO = 64;                         // transmit FIFO of the adapter (CAN_QUEUE_SIZE of the firmware): more frames overflow it
+const ELM_MAX_BLOB = 2047;                      // biggest transmit transfer the firmware takes
+const ELM_TX_FIFO = 64;                         // transmit queue of a firmware without a ring (CAN_QUEUE_SIZE): 64 frames, more overflow it
+const ELM_TX_RING_RESERVE = 72;                 // bytes of the transmit ring kept free: what a frame may lose at the end of the ring
+const ELM_TX_FRAMES_MAX = 250;                  // frames waiting for an echo at most: their markers (1..255) must all differ
+const ELM_TX_HEADER = 8;                        // bytes of an Elmue transmit message before the data
 const ELM_TX_STALL_MS = 1000;                   // echoes that stay away this long are taken as lost, so the queue cannot stay blocked
+const ELM_TX_LOST_MS = 100;                     // the FIFO looks full this long while later frames were echoed: the missing echoes are lost
+const ELM_ERID_BUS_OFF = 0x40, ELM_ERID_RESTARTED = 0x100;   // error classes of an error report (can_protocol_elmue.h)
+const ELM_MARKER_OFF = 7;                       // byte of the marker in an Elmue transmit message (1..255; the worker sets it when it sends)
 const BATCH_CREDITS = 4;            // snapshots that may be unacknowledged by the page
 const PUBLISH_MS = 16;              // snapshot period (about one display frame)
 const STAGE_REC_HEADER = 12;        // u16 len | u8 dev | u8 ep_address | f64 host_time_ms
@@ -121,6 +128,21 @@ function detectProtocol(vid, pid) {
 
 // Firmware info record of a PCAN-USB FD adapter (layout of struct pcan_usbfd_fw_info; the fields after the
 // first 28 bytes exist only in newer records, the record says how long it is)
+// The interface of channel `ch` of a multi-channel gs_usb adapter: the ch-th vendor specific interface with a bulk IN and OUT endpoint
+// (the CANable 2.5: interfaces 0, 2, 3; interface 1 is the firmware update). -1 if the adapter has fewer: its channels share interface 0.
+function channelInterface(usb, ch) {
+    try {
+        const list = usb.configuration.interfaces.filter(i => {
+            const a = i.alternate;
+            return a && a.interfaceClass === 0xFF && a.endpoints.some(e => e.type === 'bulk' && e.direction === 'in') &&
+                   a.endpoints.some(e => e.type === 'bulk' && e.direction === 'out');
+        }).map(i => i.interfaceNumber).sort((a, b) => a - b);
+        return ch < list.length ? list[ch] : -1;
+    } catch (e) {
+        return -1;
+    }
+}
+
 function parsePcanFwInfo(dv) {
     const len = dv.byteLength;
     if (len < 28) return null;
@@ -179,6 +201,16 @@ class Device extends UsbPort {
         this.rxEnabled = false;         // the page opened the gate: received frames are processed
         this.protocol = this.protocolId;
         this.syncTotal = 0;             // clock samples the core had when the statistics were last posted
+        // Multi-channel adapters: every channel has a slot (and a Device) of its own. Channel 0 opens the USB device; a further channel
+        // shares it (`parent` is the Device of channel 0, `channel` its number) and claims its own interface if the adapter has one.
+        this.parent = null;
+        this.channel = 0;
+        this.children = [];             // channel 0: the Devices of the other channels, by channel number
+    }
+
+    // The other channels of this adapter that run in the legacy protocol: their frames come through this Device's receive transfers
+    legacyChildActive() {
+        return this.children.some(c => c && c.usb && c.rxEnabled && !c.elmue);
     }
 
     post(type, fields, transfer) {
@@ -198,6 +230,13 @@ class Device extends UsbPort {
     get protocolId() { return PROTO_GS; }                   // CanProtocolType
     async handshake(usb) { throw new Error('not implemented'); }   // -> { layout: {rxEp, txEp, cmdEp, rxSize}, info, text }
     onRxEnable(m) {}                // the receive gate opens (the page started a channel); the core is told the protocol here
+    // Transfers in flight: with blobs one by default (the frames that queue up meanwhile go together in the next); more keep the next blob
+    // waiting at the USB host, so a late completion does not leave the adapter without frames. The frames of every blob on the way are
+    // counted as waiting for their echo (stampTx at planTx), so the room on the adapter is never given out twice. Bulk OUT keeps the order.
+    applyInflight() {
+        this.opt.txInflight = this.txBlobs ? (this.txBlobInflight || TX_BLOB_INFLIGHT) : TX_INFLIGHT;
+    }
+
     onRxStarted(m) {}               // the gate is open and the adapter is connected
     onRxStopped() {}                // the gate closed
     onTeardown() {}                 // the session ends
@@ -208,11 +247,22 @@ class Device extends UsbPort {
     // Hooks of the UsbPort
     // -----------------------------------------------------------------------------------------
 
-    onOpening() { core._core_set_protocol(this.dev, this.protocolId); }      // also starts a fresh receive stream
+    onOpening() {
+        core._core_set_protocol(this.dev, this.protocolId);                 // also starts a fresh receive stream
+        core._core_set_rx_enabled(this.dev, 0);                             // nothing of this slot counts before its channel starts
+    }
     onRecovered() { core._core_reset_stream(this.dev); }                     // the aborted transfers may have cut a record in two
-    beforeTeardown() { publishTick(); }                                      // hand over the last aggregates (of all adapters)
+    beforeTeardown() {
+        publishTick();                                                      // hand over the last aggregates (of all adapters)
+        // channel 0 goes: the other channels of the adapter go with it (they share its USB device)
+        for (const c of this.children) if (c && c.usb) c.lost('the adapter (its channel 1) was closed');
+    }
     afterTeardown() {
         this.rxEnabled = false;
+        if (this.parent) {
+            if (core) core._core_set_channel_slot(this.parent.dev, this.channel, -1);
+            if (this.parent.children[this.channel] === this) this.parent.children[this.channel] = null;
+        }
         this.onTeardown();
         updateTimers();
     }
@@ -233,7 +283,7 @@ class Device extends UsbPort {
 
     // Copy one completed transfer into the core's staging buffer as [u16 len][u8 dev][u8 ep][f64 time][bytes]
     onRxData(dv) {
-        if (!this.rxEnabled || !core) return;
+        if (!core || (!this.rxEnabled && !this.legacyChildActive())) return;
         stageBytes(this.dev, 0x80 | this.rxEp, new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength), now());
     }
 
@@ -250,8 +300,11 @@ class Device extends UsbPort {
         const n = core._core_take_events(this.dev);
         if (n <= 0) return;
         const ptr = core._core_reply_ptr();
-        this.post('events', { text: utf8.decode(core.HEAPU8.subarray(ptr, ptr + n)) });
+        const text = utf8.decode(core.HEAPU8.subarray(ptr, ptr + n));
+        this.onEventText(text);
+        this.post('events', { text: text });
     }
+    onEventText() {}
 
     // -----------------------------------------------------------------------------------------
     // Open / close
@@ -268,10 +321,34 @@ class Device extends UsbPort {
             return;
         }
 
+        // A further channel of a multi-channel adapter: it shares the USB device that channel 0 opened
+        let criteria = { vid: m.vid, pid: m.pid, serial: m.serial };
+        this.parent = null;
+        this.channel = 0;
+        this.opt.iface = IFACE;
+        this.opt.autoReceive = true;
+        if (Number.isInteger(m.parent) && m.channel > 0) {
+            const p = devices[m.parent];
+            if (!p || !p.usb || p.parent || p.constructor !== this.constructor) {
+                this.post('closed', { reason: 'the adapter of this channel (its channel 1) is not connected' });
+                return;
+            }
+            this.parent = p;
+            this.channel = m.channel;
+            this.opt.iface = channelInterface(p.usb, m.channel);           // -1: the channels share the interface of channel 0
+            this.opt.autoReceive = false;                                   // started with the channel (see applyRxLayout)
+            criteria = { device: p.usb, shared: true };
+        }
+
         // The endpoint layout (and, for PEAK, the firmware info) depends on the protocol of this class
         let hs;
         try {
-            hs = await this.openDevice({ vid: m.vid, pid: m.pid, serial: m.serial }, usb => this.handshake(usb));
+            hs = await this.openDevice(criteria, usb => this.handshake(usb));
+            if (this.parent) {
+                if (!this.parent.usb) throw new Error('channel 1 was closed meanwhile');
+                this.parent.children[this.channel] = this;
+                core._core_set_channel_slot(this.parent.dev, this.channel, this.dev);
+            }
         } catch (err) {
             this.error('open failed:', err);
             this.post('closed', { reason: 'open failed: ' + errText(err) });
@@ -298,6 +375,7 @@ class Device extends UsbPort {
         const ackId = m.id >= 0 ? m.id : m.request;     // the page may tag a control OUT with an id of its own
         if (!this.usb) {
             if (isOut) this.post('ctrl_ack', { request: ackId, ok: false });
+            else if (m.id >= 0) this.post('ctrl_in', { request: ackId, data: new ArrayBuffer(0) });
             return;
         }
         const setup = {
@@ -306,7 +384,8 @@ class Device extends UsbPort {
         };
         const r = await this.controlTransfer(isOut, setup, isOut ? m.data : m.length);
         if (isOut) this.post('ctrl_ack', { request: ackId, ok: r.ok });
-        else if (r.data) this.post('ctrl_in', { request: m.request, data: r.data }, [r.data]);
+        else if (r.data) this.post('ctrl_in', { request: ackId, data: r.data }, [r.data]);
+        else if (m.id >= 0) this.post('ctrl_in', { request: ackId, data: new ArrayBuffer(0) });   // a tagged request is answered even when it failed
     }
 
     // Bulk OUT command transfer (PCAN): same queue and timeout as the control transfers, acknowledged
@@ -329,6 +408,7 @@ class Device extends UsbPort {
         if (!enable) {
             processStage();                 // everything received before the stop still counts
             this.rxEnabled = false;
+            if (core) core._core_set_rx_enabled(this.dev, 0);
             this.onRxStopped();
             return;
         }
@@ -339,10 +419,15 @@ class Device extends UsbPort {
             core._core_reset_stream(this.dev);      // and the record stream starts at a record boundary
         }
         this.rxEnabled = true;
+        if (core) core._core_set_rx_enabled(this.dev, 1);
         if (!this.usb) return;
         this.onRxStarted(m);
-        this.reconfigureRx(m.ep, m.size);
+        this.applyRxLayout(m);
     }
+
+    // The receive endpoint and size the channel runs with (0 = keep). A further channel of a multi-channel adapter decides here
+    // which endpoints it uses (GsUsbDevice).
+    applyRxLayout(m) { this.reconfigureRx(m.ep, m.size); }
 
     // -----------------------------------------------------------------------------------------
     // Statistics for the page (once a second) and the watchdog of the transport
@@ -353,8 +438,11 @@ class Device extends UsbPort {
         this.post('stats', {
             rxPerSec: this.st.rx - this.st.rxPrev, txDropped: this.st.txDropped,
             recoveries: this.st.recoveries, rxErrors: this.st.rxErrors, txErrors: this.st.txErrors,
-            txGateMs: Math.round(this.st.txGateMs || 0), txXfers: this.st.txXfers, txFrames: this.st.txFrames     // cumulative
+            txGateMs: Math.round(this.st.txGateMs || 0), txXfers: this.st.txXfers, txFrames: this.st.txFrames, txEchoLost: this.st.txEchoLost || 0,    // cumulative
+            txOutMs: Math.round(this.st.txOutMs || 0),                      // cumulative: time the transmit transfers took
+            txOutMaxMs: Math.round(this.st.txOutMaxMs || 0)                 // the longest one since the previous stats message
         });
+        this.st.txOutMaxMs = 0;
         this.st.rxPrev = this.st.rx;
         this.watchdog();
     }
@@ -369,7 +457,10 @@ class GsUsbDevice extends Device {
     constructor(dev) {
         super(dev);
         this.elmue = false;             // the channel runs in Elmue mode: the core needs the transmitted frames to resolve the tx echoes
-        this.txFifo = ELM_TX_FIFO;      // slots of the adapter's transmit FIFO the worker may fill (the page can lower it: message tx_fifo)
+        this.txCap = 0;                 // frames the worker may have on the adapter at most, 0 = what its queue holds (message tx_fifo)
+        this.txNoEcho = false;          // frames go with marker 0: no tx echo, no FIFO accounting (message tx_fifo)
+        this.txQueueBytes = 0;          // the adapter's transmit ring in bytes (board info), 0 = a queue of ELM_TX_FIFO frames
+        this.txBlobInflight = 0;        // TX blob transfers in flight at once, 0 = TX_BLOB_INFLIGHT (message tx_fifo)
 
         // Clock synchronisation (GS_USB_BREQ_TIMESTAMP)
         this.syncOn = false;
@@ -381,10 +472,34 @@ class GsUsbDevice extends Device {
     get protocolId() { return PROTO_GS; }
 
     async handshake(usb) {
-        const ep = inspectEndpoints(usb, USB_OPTIONS);
+        // A further channel: its own interface (the Elmue protocol of the CANable 2.5 gives every channel one), else the endpoints of
+        // channel 0, which carry every channel in the gs_usb protocol (the frame says which)
+        this.ownLayout = null;
+        if (this.parent && this.opt.iface < 0) {
+            const p = this.parent;
+            return { layout: { rxEp: p.rxEp, txEp: p.txEp, cmdEp: 0, rxSize: p.rxSize }, info: 'channel=' + this.channel,
+                     text: 'channel ' + (this.channel + 1) + ' through the endpoints of channel 1' };
+        }
+        const ep = inspectEndpoints(usb, Object.assign({}, USB_OPTIONS, { iface: this.opt.iface }));
         // 2048 bytes: the biggest transfer of the Elmue protocol (a blob of several frames); a legacy adapter simply
         // ends its transfers early. The page asks for the same size when it starts an Elmue channel, so no re-claim is needed.
-        return { layout: { rxEp: ep.rxEp, txEp: ep.txEp, cmdEp: 0, rxSize: Math.max(GS_RX_SIZE, ep.rxSize) }, info: '', text: ep.text };
+        const layout = { rxEp: ep.rxEp, txEp: ep.txEp, cmdEp: 0, rxSize: Math.max(GS_RX_SIZE, ep.rxSize) };
+        if (this.parent) this.ownLayout = layout;
+        return { layout: layout, info: this.parent ? 'channel=' + this.channel : '',
+                 text: (this.parent ? 'channel ' + (this.channel + 1) + ', interface ' + this.opt.iface + ': ' : '') + ep.text };
+    }
+
+    // A further channel: in the Elmue protocol it uses the endpoints of its own interface; in the gs_usb protocol every channel goes
+    // through the endpoints of channel 0 (the core picks this channel's frames out of channel 0's transfers by the channel byte)
+    applyRxLayout(m) {
+        if (!this.parent) { super.applyRxLayout(m); return; }
+        if (this.elmue && this.ownLayout) {
+            this.txEp = this.ownLayout.txEp;
+            this.beginRx(this.ownLayout.rxEp, m.size);
+        } else {
+            this.stopRx();
+            this.txEp = this.parent.txEp;
+        }
     }
 
     probeRequest() {
@@ -395,25 +510,60 @@ class GsUsbDevice extends Device {
     onRxEnable(m) {
         this.elmue = !!m.elmue;
         this.txBlobs = this.elmue && !!m.blobs;
-        this.opt.txInflight = this.txBlobs ? TX_BLOB_INFLIGHT : TX_INFLIGHT;
+        this.applyInflight();
+        this.txMarker = 0;
         this.txBlockedSince = 0;
+        this.txQueueBytes = this.elmue ? Math.max(0, m.txQueueBytes | 0) : 0;
         if (this.elmue) core._core_set_elmue(this.dev, m.ts ? 1 : 0);
         else core._core_set_protocol(this.dev, PROTO_GS);
     }
 
     onRxStarted(m) { if (m.ts) this.startSync(); }
     onRxStopped() { this.stopSync(); }
-    onTeardown() { this.elmue = false; this.txBlobs = false; this.txFifo = ELM_TX_FIFO; this.opt.txInflight = TX_INFLIGHT; this.stopSync(); }
+    onTeardown() {
+        this.elmue = false; this.txBlobs = false; this.txCap = 0; this.txNoEcho = false; this.txQueueBytes = 0; this.txBlobInflight = 0;
+        this.opt.txInflight = TX_INFLIGHT;
+        this.stopSync();
+    }
 
-    // Elmue echoes only carry a marker: the core keeps the frame until its echo arrives
-    onTxQueued(data, ep) {
-        if (this.elmue && this.rxEnabled && core) stageBytes(this.dev, ep ? (ep & 0x7F) : this.txEp, new Uint8Array(data), now());
+    // Elmue echoes only carry a marker: the core keeps the frame under it until its echo arrives. The marker is given here, when the frame
+    // is sent, not by the page: only the frames on the wire (at most the FIFO) hold one, so the queue can be as long as it likes and
+    // a marker is never taken while its frame still waits (the page's marker, from a counter of its own, is overwritten).
+    stampTx(item) {
+        if (item.stamped) return;               // sent again after a stall: it keeps its marker
+        const b = new Uint8Array(item.data);
+        if (b.length <= ELM_MARKER_OFF || b[1] !== ELM_TX_FRAME) return;
+        item.stamped = true;
+        if (this.txNoEcho) { b[ELM_MARKER_OFF] = 0; return; }      // marker 0: the firmware sends no echo, nothing waits for one
+        if (++this.txMarker > 255) this.txMarker = 1;
+        b[ELM_MARKER_OFF] = this.txMarker;
+        stageBytes(this.dev, item.ep ? (item.ep & 0x7F) : this.txEp, b, now());
     }
 
     drainAux() {
+        this.drainEvents();                             // error reports: Elmue messages, and the error frames of the legacy protocol
         if (!this.elmue) return;
-        this.drainEvents();
         if (this.txBlockedSince) this.pumpTx();         // echoes have freed slots of the adapter's transmit FIFO
+    }
+
+    // Error reports "E<err_id 8 hex>:<data>": bus off (0x40) and its recovery (controller restarted, 0x100; firmware 0x261213). The firmware
+    // drops the frames waiting in its transmit queue at the recovery and sends no echo for them, so their room is free at once instead of
+    // after ELM_TX_STALL_MS (counted as lost echoes).
+    onEventText(text) {
+        if (!this.elmue || text.indexOf('E') < 0) return;
+        let reset = false;
+        for (const line of text.split('\n')) {
+            if (line.length < 9 || line[0] !== 'E') continue;
+            const id = parseInt(line.substr(1, 8), 16);
+            if (id & (ELM_ERID_BUS_OFF | ELM_ERID_RESTARTED)) reset = true;
+        }
+        if (!reset) return;
+        const pending = core._core_tx_pending(this.dev);
+        if (pending > 0) {
+            core._core_tx_forget(this.dev);
+            this.st.txEchoLost = (this.st.txEchoLost || 0) + pending;
+        }
+        if (this.txBlockedSince) { this.foldGateTime(now()); this.txBlockedSince = 0; this.pumpTx(); }
     }
 
     // The time the FIFO gate kept the queue back is counted (st.txGateMs, in the statistics): a rate limited by it is limited by the
@@ -429,16 +579,43 @@ class GsUsbDevice extends Device {
         super.tick();
     }
 
-    // Elmue: the adapter's transmit FIFO holds ELM_TX_FIFO frames and drops what does not fit, so no more frames are put on the wire than
-    // it has free slots (the core knows how many are waiting for their echo; the frames still in our queue are staged but not sent).
-    // With TX blobs the queued frames go out together, up to the free slots and the size of a blob.
+    // Bytes a transmit message takes in the adapter's ring: 8 + the data rounded up to 4 (ElmTxQueueCost in can_protocol_elmue.h)
+    static ringCost(item) {
+        const n = Math.max(0, item.data.byteLength - ELM_TX_HEADER);
+        return 8 + ((n + 3) & ~3);
+    }
+
+    // Room on the adapter for frames of the queue: { frames, bytes }. An older firmware queues ELM_TX_FIFO frames whatever their size and
+    // drops a blob that does not fit; a firmware with a ring (txQueueBytes) holds frames by their size, keeps what fits of a blob and holds
+    // the transfer back (NAK) until the rest fits. The frames on the wire are the ones waiting for their echo (see stampTx); without
+    // echoes nothing tells how full the queue is: a blob is at most what the queue holds, the adapter's back pressure does the rest.
+    txRoom() {
+        const ring = this.txQueueBytes > 0;
+        const window = ring ? ELM_TX_FRAMES_MAX : ELM_TX_FIFO;
+        const cap = this.txCap > 0 ? Math.min(this.txCap, window) : window;
+        if (this.txNoEcho) return { frames: ring && this.txCap <= 0 ? 255 : cap, bytes: Infinity };
+        return { frames: cap - core._core_tx_pending(this.dev),
+                 bytes: ring ? this.txQueueBytes - ELM_TX_RING_RESERVE - core._core_tx_pending_bytes(this.dev) : Infinity };
+    }
+
+    // Elmue: no more frames are put on the wire than the adapter's transmit queue has room for (txRoom). With TX blobs the queued frames
+    // go out together, up to that room and the size of a blob.
     planTx(queue, head) {
         if (!this.elmue || !core || !this.rxEnabled) return { count: 1 };
         const waiting = queue.length - head;
-        if (stageOff > 0) { core._core_process(stageOff); stageOff = 0; }    // the frames staged so far must be in the core's table
-        const onWire = Math.max(0, core._core_tx_pending(this.dev) - waiting);
-        let free = this.txFifo - onWire;
-        if (free < 1) {
+        if (stageOff > 0) { core._core_process(stageOff); stageOff = 0; }    // the frames sent so far must be in the core's table
+        const first = GsUsbDevice.ringCost(queue[head]);
+        const full = r => r.frames < 1 || r.bytes < first;
+        let room = this.txRoom();
+        if (full(room) && this.txBlockedSince && now() - this.txBlockedSince >= ELM_TX_LOST_MS) {
+            // frames sent before an echoed one whose echoes did not come: lost, their room is free (counted in st.txEchoLost)
+            const lost = core._core_tx_forget_stale(this.dev);
+            if (lost > 0) {
+                this.st.txEchoLost = (this.st.txEchoLost || 0) + lost;
+                room = this.txRoom();
+            }
+        }
+        if (full(room)) {
             const t = now();
             if (!this.txBlockedSince) { this.txBlockedSince = t; this.txGateMark = t; }
             this.foldGateTime(t);
@@ -448,27 +625,31 @@ class GsUsbDevice extends Device {
             }
             this.warn('transmit FIFO of the adapter did not free for ' + ELM_TX_STALL_MS + ' ms (no bus partner or acknowledge?), echoes taken as lost');
             core._core_tx_forget(this.dev);
-            free = this.txFifo;
+            room = this.txRoom();
         }
         this.foldGateTime(now());
         this.txBlockedSince = 0;
-        if (!this.txBlobs) return { count: 1 };
+        if (!this.txBlobs) { this.stampTx(queue[head]); return { count: 1 }; }
 
-        let count = 0, size = 2;
+        let count = 0, size = 2, bytes = 0;
         const ep = queue[head].ep;
-        while (count < waiting && count < free && count < 255) {
+        while (count < waiting && count < room.frames && count < 255) {
             const item = queue[head + count];
             const b = item.data;
             if (item.ep !== ep || b.byteLength < 2 || new Uint8Array(b)[1] !== ELM_TX_FRAME || size + b.byteLength > ELM_MAX_BLOB) break;
+            const cost = GsUsbDevice.ringCost(item);
+            if (count > 0 && bytes + cost > room.bytes) break;
+            bytes += cost;
             size += b.byteLength;
             count++;
         }
-        if (count < 2) return { count: 1 };
+        if (count < 2) { this.stampTx(queue[head]); return { count: 1 }; }
         const out = new Uint8Array(size);
         out[0] = count;
         out[1] = ELM_TX_BLOB;
         let off = 2;
         for (let i = 0; i < count; i++) {
+            this.stampTx(queue[head + i]);
             const part = new Uint8Array(queue[head + i].data);
             out.set(part, off);
             off += part.length;
@@ -829,6 +1010,16 @@ function processStage() {
 function publishTick() {
     if (!core) return;
     processStage();
+    // the transmit counters of every adapter, about once a display frame when they changed: the page keeps its frames in the queue
+    // topped up by them (benchmark: keep the worker's queue full)
+    for (const d of devices) {
+        if (!d || !d.usb || !d.st) continue;
+        const taken = d.st.txFrames | 0, dropped = d.st.txDropped | 0;
+        if (taken === d.txqTaken && dropped === d.txqDropped) continue;
+        d.txqTaken = taken;
+        d.txqDropped = dropped;
+        d.post('txq', { taken: taken, dropped: dropped });
+    }
     if (credits <= 0) return;
     const n = core._core_publish();
     if (n <= 0) return;
@@ -898,7 +1089,14 @@ self.onmessage = (ev) => {
         case 'cmd_out':  d.enqueue(() => d.cmdOut(m)); break;
         case 'tx':       d.enqueueTx(m.data, m.ep); break;
         case 'rx':       d.setRx(m); break;
-        case 'tx_fifo':  if (d.txFifo !== undefined) d.txFifo = Math.max(1, Math.min(ELM_TX_FIFO, m.slots | 0)); break;
+        case 'tx_fifo':
+            if (d.txCap === undefined) break;
+            d.txCap = Math.max(0, Math.min(ELM_TX_FRAMES_MAX, m.slots | 0));      // 0: what the adapter's queue holds
+            d.txNoEcho = !!m.noEcho;
+            d.txBlobInflight = Math.max(0, Math.min(TX_BLOB_INFLIGHT_MAX, m.inflight | 0));
+            d.applyInflight();
+            d.pumpTx();
+            break;
     }
 };
 
@@ -912,7 +1110,7 @@ function onSerialMessage(ev) {
 if (typeof navigator !== 'undefined' && navigator.usb) {
     navigator.usb.addEventListener('disconnect', (ev) => {
         // Prefer object identity: identical adapters without serial number look the same otherwise
-        const open = devices.filter(x => x && x.usb);
+        const open = devices.filter(x => x && x.usb && !x.parent);      // channel 0 takes the other channels with it
         let hit = open.find(x => x.usb === ev.device);
         if (!hit) {
             const same = open.filter(x => sameDevice(ev.device, x.usb));

@@ -37,7 +37,8 @@ What `UsbPort` does for you:
 * **Loss**: an unplugged adapter ends the session at once (`onLost`).
 
 Also available: `openDevice({ device })` takes a `USBDevice` the caller already holds (e.g. from `requestDevice()`) instead of matching one, and
-may select a configuration; with the option `autoReceive: false` nothing is received until `beginRx(endpoint, size)` (and `stopRx()` ends it);
+may select a configuration; `openDevice({ device, shared: true })` uses a device another port has open (another interface or channel of the
+same adapter): it claims only its own interface (`iface`, none with -1) and closing it releases that interface instead of closing the device; with the option `autoReceive: false` nothing is received until `beginRx(endpoint, size)` (and `stopRx()` ends it);
 `enqueueTx(data, ep, done)` calls `done(ok)` when the transfer finished or will never run. `libs/emscripten-webusb` builds a C API for
 Emscripten programs on these.
 

@@ -11,30 +11,43 @@ function createChecks() {
     return c;
 }
 
-// A mock USBDevice. `controlIn(setup, len)` answers control IN requests (returns a DataView or null).
-function createMockDevice(vendorId, productId, serialNumber, controlIn) {
-    const state = { rxWaiters: [], ctrlLog: [], txOut: [], t0: performance.now() };
+// A mock USBDevice. `controlIn(setup, len)` answers control IN requests (returns a DataView, null for zeros, or 'stall'). `interfaces`: the interfaces of
+// the configuration (default: interface 0 with bulk IN 1 and OUT 2).
+function createMockDevice(vendorId, productId, serialNumber, controlIn, interfaces) {
+    const state = { rxWaiters: [], ctrlLog: [], txOut: [], claimed: [], released: [], t0: performance.now() };
     const device = {
         vendorId, productId, serialNumber, opened: false,
-        configuration: { interfaces: [{ interfaceNumber: 0, alternate: { endpoints: [
+        configuration: { interfaces: interfaces || [{ interfaceNumber: 0, alternate: { endpoints: [
             { direction: 'in', endpointNumber: 1, type: 'bulk', packetSize: 64 }, { direction: 'out', endpointNumber: 2, type: 'bulk', packetSize: 64 }] } }] },
         async open() { this.opened = true; }, async close() { this.opened = false; },
-        async selectConfiguration() {}, async claimInterface() {}, async clearHalt() {},
-        async releaseInterface() { state.rxWaiters = []; },          // aborts the pending transfers
+        async selectConfiguration() {}, async claimInterface(n) { state.claimed.push(n); }, async clearHalt() {},
+        async releaseInterface(n) { state.released.push(n); state.rxWaiters = []; },          // aborts the pending transfers
         async controlTransferIn(setup, len) {
             state.ctrlLog.push({ request: setup.request, value: setup.value, recipient: setup.recipient, t: performance.now() - state.t0 });
             await sleep(1 + Math.random() * 1.5);
             const dv = controlIn ? controlIn(setup, len, state) : null;
+            if (dv === 'stall') return { status: 'stall' };                  // the adapter refuses the request
             return { status: 'ok', data: dv || new DataView(new ArrayBuffer(len)) };
         },
         async controlTransferOut(setup, data) { state.ctrlLog.push({ request: setup.request, value: setup.value, out: true }); return { status: 'ok', bytesWritten: data.byteLength }; },
         transferIn(ep, len) { return new Promise(res => state.rxWaiters.push({ ep, len, res })); },
         async transferOut(ep, data) {
+            state.txActive = (state.txActive || 0) + 1;
+            state.txMaxActive = Math.max(state.txMaxActive || 0, state.txActive);
+            if (state.txDelayMs) await sleep(state.txDelayMs);      // an adapter that holds the transfer back (NAK)
+            state.txActive--;
             state.txOut.push({ ep, data: new Uint8Array(data.buffer ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) : data) });
             return { status: 'ok', bytesWritten: data.byteLength };
         },
     };
     state.device = device;
+    // completes a pending transferIn of endpoint `ep`
+    state.pushRxEp = (ep, bytes) => {
+        const i = state.rxWaiters.findIndex(w => w.ep === ep);
+        if (i < 0) throw new Error('no pending transferIn on endpoint ' + ep);
+        const w = state.rxWaiters.splice(i, 1)[0];
+        w.res({ status: 'ok', data: new DataView(new Uint8Array(bytes).buffer) });
+    };
     state.pushRx = (bytes) => {
         const w = state.rxWaiters.shift();
         if (!w) throw new Error('no pending transferIn');

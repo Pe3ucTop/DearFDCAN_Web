@@ -5,6 +5,9 @@
 // SocketCAN / gs_usb CAN ID flags
 constexpr uint32_t GS_CAN_EFF_FLAG = 0x80000000U; // Extended Frame Format (29-bit)
 constexpr uint32_t GS_CAN_RTR_FLAG = 0x40000000U; // Remote Transmission Request
+constexpr uint32_t GS_CAN_ERR_FLAG = 0x20000000U; // error frame (SocketCAN CAN_ERR_FLAG): the adapter's error report, not bus data
+constexpr uint32_t GS_CAN_ERR_MASK = 0x1FFFFFFFU; // the error classes (CAN_ERR_TX_TIMEOUT, CAN_ERR_ACK, CAN_ERR_BUSOFF, ...)
+constexpr uint32_t GS_CAN_ERR_DUPLICATES = 0x0004U | 0x0008U | 0x0010U | 0x0200U; // CAN_ERR_CRTL, _PROT, _TRX, _CNT: details in the data
 
 // gs_host_frame flags
 constexpr uint8_t GS_CAN_FLAG_FD  = (1 << 1);
@@ -16,6 +19,28 @@ static CanMessage ParseSingleFrame(const uint8_t* buffer, int length) {
     const GsHostFrame* frame = reinterpret_cast<const GsHostFrame*>(buffer);
 
     CanMessage msg;
+    // The channel of a multi-channel adapter (all channels share the endpoints in the gs_usb protocol); the core turns it into the
+    // device slot of that channel
+    msg.dev = frame->channel;
+    if (frame->can_id & GS_CAN_ERR_FLAG) {
+        // An error frame (bus off, error passive, no ACK, Tx timeout, ...): the same layout as an Elmue error message, the error classes
+        // in the ID and 8 bytes of details (byte 5: the app flags of a CANable 2.5, 6/7: the error counters). It is never an echo.
+        // A CANable 2.5 in the legacy protocol reports a frame it had to discard (Tx timeout, bus off, CAN FD in a classic channel) this way
+        // and sends no echo for it (firmware 0x261119; older firmware sent a fake echo, as if the frame had been taken).
+        // The classes that only repeat the data bytes are dropped, so the id has the meaning of the Elmue error message
+        // (CanProtocolElmue::DecodeError): 0x004 controller problem (data[1]), 0x008 protocol violation (data[2]), 0x010 transceiver (data[4])
+        // and 0x200, SocketCAN's CAN_ERR_CNT (counters in data[6], [7]; firmware 0x261213), which is a CRC error in the Elmue protocol.
+        // A firmware before 0x261213 set 0x200 for a CRC error in the legacy protocol too: that report shows no CRC error now.
+        msg.is_error = true;
+        msg.id = frame->can_id & GS_CAN_ERR_MASK & CAN_ID_SFF_MASK & ~GS_CAN_ERR_DUPLICATES;
+        msg.dlc = 8;
+        msg.payload.assign(frame->data, frame->data + 8);
+        if (length == 24 || length >= 80) {
+            std::memcpy(&msg.hw_timestamp_us, buffer + (length == 24 ? 20 : 76), sizeof(uint32_t));
+            msg.has_hw_timestamp = true;
+        }
+        return msg;
+    }
     msg.is_tx_echo  = (frame->echo_id != 0xFFFFFFFFU);
     msg.is_extended = (frame->can_id & GS_CAN_EFF_FLAG) != 0;
     msg.is_rtr      = (frame->can_id & GS_CAN_RTR_FLAG) != 0;

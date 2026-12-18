@@ -161,7 +161,7 @@ int main(int, char**) {
         g_AppUI.OnNotice(text);
     });
 
-    webusb.SetOnControlIn([](int dev, uint8_t request, const uint8_t* data, int length) {
+    webusb.SetOnControlIn([](int dev, int request, const uint8_t* data, int length) {
         g_AppUI.OnControlDataReceived(dev, request, data, length);
     });
 

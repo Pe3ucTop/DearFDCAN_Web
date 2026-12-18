@@ -22,14 +22,16 @@ add_library(imgui_objs OBJECT
 target_include_directories(imgui_objs PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 
 # --- the page ---
-add_library(page_objs OBJECT main.cpp webusb_bridge.cpp app_ui.cpp benchmark.cpp clipboard.cpp)
+# app_ui.cpp: the slots, the adapters' events, transmitting and the layout; ui/: one file per window (DEARFDCAN_UI_SOURCES)
+include(${APP_DIR}/ui/ui_sources.cmake)
+add_library(page_objs OBJECT main.cpp webusb_bridge.cpp app_ui.cpp benchmark.cpp clipboard.cpp ${DEARFDCAN_UI_SOURCES})
 target_include_directories(page_objs PUBLIC ${APP_DIR})
 target_link_libraries(page_objs PUBLIC can_adapters can_engine imgui_objs PRIVATE dearfdcan_warnings)
 # (can_engine: only its header can_wire.h is needed here; its objects are linked into the worker module, not into the page)
 
 set(PAGE_EXPORTS
     _main _malloc _free _webusb_cb_device_added _webusb_cb_device_opened _webusb_cb_device_closed _webusb_cb_message
-    _webusb_cb_snapshot _webusb_cb_ctrl_in _webusb_cb_ctrl_ack _webusb_cb_stats _webusb_cb_sync _webusb_cb_events _webusb_cb_log)
+    _webusb_cb_snapshot _webusb_cb_ctrl_in _webusb_cb_ctrl_ack _webusb_cb_stats _webusb_cb_txq _webusb_cb_sync _webusb_cb_events _webusb_cb_log)
 list(JOIN PAGE_EXPORTS "," PAGE_EXPORTS_ARG)
 set(PAGE_LINK_OPTIONS
     -sUSE_GLFW=3 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
@@ -41,7 +43,7 @@ set(PAGE_LINK_OPTIONS
 set(CORE_EXPORTS
     _core_stage_ptr _core_stage_cap _core_out_ptr _core_out_cap _core_process _core_publish _core_clear_table _core_clear_trace
     _core_set_trace_enabled _core_reset_clock _core_set_protocol _core_reset_stream _core_set_rx_enabled _core_take_replies
-    _core_reply_ptr _core_set_elmue _core_clock_sample _core_clock_stats _core_take_events _core_tx_pending _core_tx_forget)
+    _core_reply_ptr _core_set_elmue _core_clock_sample _core_clock_stats _core_take_events _core_tx_pending _core_tx_pending_bytes _core_tx_forget _core_tx_forget_stale _core_set_channel_slot)
 list(JOIN CORE_EXPORTS "," CORE_EXPORTS_ARG)
 set(CORE_LINK_OPTIONS
     -sMODULARIZE=1 -sEXPORT_NAME=createCanCore -sENVIRONMENT=worker -sALLOW_MEMORY_GROWTH=1

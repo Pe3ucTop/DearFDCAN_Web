@@ -45,17 +45,20 @@ struct ITransport {
     virtual ~ITransport() = default;
     // Vendor control OUT. The acknowledgement carries `id` when it is >= 0, else `request`.
     virtual void ControlOut(uint8_t request, uint16_t value, uint16_t index, const uint8_t* data, int length, int id = -1) = 0;
-    virtual void ControlIn(uint8_t request, uint16_t value, uint16_t index, uint16_t length) = 0;
+    // Vendor control IN. The answer carries `id` when it is >= 0, else `request`; with an id a failed request (stall, timeout) is answered
+    // too, with no data (without an id it is not answered at all).
+    virtual void ControlIn(uint8_t request, uint16_t value, uint16_t index, uint16_t length, int id = -1) = 0;
     // Bulk command transfer (PEAK) or command line (SLCAN); acknowledged with `id`
     virtual void CommandOut(int id, const uint8_t* data, int length) = 0;
-    // Starts / stops the processing of received frames (endpoint 0 / size 0: as detected by the worker); `flags`: kRxFlag*
-    virtual void StartRx(int endpoint, int size, int flags) = 0;
+    // Starts / stops the processing of received frames (endpoint 0 / size 0: as detected by the worker); `flags`: kRxFlag*.
+    // `tx_queue_bytes` (Elmue): size of the adapter's transmit ring in bytes, 0 = a queue of 64 frames (ElmBoardInfo::tx_queue_bytes)
+    virtual void StartRx(int endpoint, int size, int flags, int tx_queue_bytes = 0) = 0;
     virtual void StopRx() = 0;
 };
 
 struct IAdapterListener {
     virtual ~IAdapterListener() = default;
-    virtual void OnNotice(const std::string& text) = 0;      // a message for the user
+    virtual void OnNotice(int dev, const std::string& text) = 0;      // a message for the user about the adapter of slot `dev`
 };
 
 // One host acceptance filter of an Elmue adapter: passes the ids with (id & mask) == (filter & mask)
@@ -83,14 +86,31 @@ struct ChannelConfig {
     bool use_hw_timestamps = true;   // gs_usb: ask for adapter timestamps (and synchronise the adapter clock with the page)
     bool termination_on = false;     // 120 ohm resistor of the adapter (only if GS_CAN_FEATURE_TERMINATION)
     bool busload_report = true;      // Elmue: ask the adapter to report the bus load
+    bool auto_bus_off_recovery = true;  // gs_usb with MKB_FEATURE_MANUAL_RECOVER (firmware 0x261213): the adapter leaves bus off by itself
+                                        // after 100 ms; false: it stays off until RecoverBusOff()
     bool use_filters = false;        // Elmue: program the host filters below into the adapter at the channel start
     AdapterHwFilter filters[ELM_MAX_HOST_FILTERS];
 };
+
+// A GPIO pin of a developer board, or the BOOT0 pin (ELM_PIN_BOOT0), as the page knows it (gs_usb Elmue, firmware 0x261213)
+struct AdapterPin {
+    uint16_t id = 0;              // ElmPinId(port, pin) or ELM_PIN_BOOT0
+    int mode = -1;                // ElmPinOp the page set last (the firmware cannot tell the mode of a pin), -1: unknown
+    int pending_mode = -1;        // ElmPinOp of the set request in flight
+    int state = -1;               // ELM_PIN_STATE_* bits of the last read, -1: not read (or the read failed)
+    int busy = 0;                 // requests in flight
+    std::string error;            // why the adapter refused the last request, "" = it did not
+};
+// "PA5", "BOOT0"
+std::string PinName(uint16_t id);
 
 // What the adapter and its channel are
 struct AdapterState {
     CanProtocolType protocol = PROTOCOL_GS_USB_CANDLELIGHT;
     bool is_serial = false;          // a Web Serial port instead of a USB device
+    // The CAN channel of the adapter this slot drives (gs_usb: wValue of the requests and the channel byte of the frames). A multi-channel
+    // adapter has a slot per channel; `config.icount` + 1 of channel 0 tells how many.
+    int channel = 0;
     bool channel_opening = false;    // start sequence sent, waiting for the acknowledgements
     bool channel_open = false;       // BUS ON
 
@@ -128,15 +148,21 @@ struct AdapterState {
     int slcan_start_last_id = 0;
     int gs_start_last_id = 0;
     std::vector<std::string> feedback_labels;   // gs_usb Elmue: what each pending ELM_BREQ_GET_LAST_ERROR answer is about
+    std::string start_rejected;      // gs_usb Elmue: the start step the adapter stalled (firmware 0x261213); its feedback read tells why
+
+    // GPIO pins the user works with (the adapter's, kept in the slot of its first channel; kept when the adapter reconnects)
+    std::vector<AdapterPin> pins;
+    AdapterPin& Pin(uint16_t id);    // the entry of the pin, added if new
 };
 
 // Bit-timing limits of an adapter: what an editor may enter and the automatic calculation may use
 CanBitTimingLimits NominalLimits(const AdapterState& st);
 CanBitTimingLimits DataLimits(const AdapterState& st);
 // Automatic bit timing for a target bit rate and sample point within the limits; if nothing fits, gs_usb keeps the old unrestricted
-// search (it always produced some value) and other protocols leave `bt` as it was
+// search (it always produced some value) and other protocols leave `bt` as it was. `data_phase`: the CAN FD data phase, which takes
+// the smallest prescaler (transmitter delay compensation needs 1 or 2)
 void CalculateTiming(CanProtocolType protocol, uint32_t fclk_hz, uint32_t bps, float sample_point, const CanBitTimingLimits& limits,
-                     GsDeviceBittiming& bt);
+                     GsDeviceBittiming& bt, bool data_phase = false);
 // Calculates both bit timings of `cfg` from the targets, the adapter's clock and limits
 void RecalculateTimings(const AdapterState& st, ChannelConfig& cfg);
 // Placeholders for an adapter that was not asked yet (80 MHz clock, wide limits)
@@ -158,7 +184,8 @@ public:
     // The worker opened the adapter: asks it what it is
     virtual void OnOpened(const DeviceOpenInfo& open) = 0;
     // Answer of a control IN (gs_usb) or of the 'V' command (SLCAN)
-    virtual void OnControlIn(uint8_t request, const uint8_t* data, int length) { (void)request; (void)data; (void)length; }
+    // `request` is the id the request was sent with (ITransport::ControlIn), else the request; `length` 0: a request with an id failed
+    virtual void OnControlIn(int request, const uint8_t* data, int length) { (void)request; (void)data; (void)length; }
     // Acknowledgement of a control OUT or command transfer, with the request or id it was sent with
     virtual void OnControlOutDone(int request, bool ok) { (void)request; (void)ok; }
     // Bus load / error / state / text lines of the worker core
@@ -174,6 +201,18 @@ public:
 
     // gs_usb with the termination feature: switches the resistor (the owner decides whether the adapter is connected)
     virtual void SetTermination(bool on) { cfg_.termination_on = on; }
+
+    // Takes the running channel out of bus off now (gs_usb with MKB_FEATURE_MANUAL_RECOVER); false if the adapter cannot
+    virtual bool CanRecoverBusOff() const { return false; }
+    virtual void RecoverBusOff() {}
+
+    // GPIO pins of developer boards and the BOOT0 pin (gs_usb Elmue, firmware 0x261213). PinsUnavailable(): why the adapter cannot,
+    // "" if it can. SetPin() sets the mode (ElmPinOp) and reads the pin back, ReadPin() reads its level; the answers and the
+    // adapter's verdict land in AdapterState::pins. The firmware accepts them only while the adapter runs the Elmue protocol (a
+    // channel started in the legacy protocol switches it off for the whole adapter).
+    virtual std::string PinsUnavailable() const { return "the adapter has no pin requests"; }
+    virtual void SetPin(uint16_t id, ElmPinOp op) { (void)id; (void)op; }
+    virtual void ReadPin(uint16_t id) { (void)id; }
 
 protected:
     virtual void SendStopCommands() = 0;

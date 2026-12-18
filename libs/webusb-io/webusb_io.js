@@ -30,7 +30,7 @@ var WebUsbIo = (function () {
 'use strict';
 
 const DEFAULTS = {
-    iface: 0,
+    iface: 0,                   // the interface the port claims; -1: none (a port that shares a device whose interface another port holds)
     defaultEpIn: 1,             // endpoint numbers (without the direction bit) used when the descriptor is not available
     defaultEpOut: 2,
     defaultRxSize: 512,
@@ -147,7 +147,7 @@ class UsbPort {
         this.pingBusy = false;
         this.pingFails = 0;
 
-        this.st = { rx: 0, rxPrev: 0, rxErrors: 0, txDropped: 0, txErrors: 0, recoveries: 0, txXfers: 0, txFrames: 0, txRetries: 0 };
+        this.st = { rx: 0, rxPrev: 0, rxErrors: 0, txDropped: 0, txErrors: 0, recoveries: 0, txXfers: 0, txFrames: 0, txRetries: 0, txOutMs: 0, txOutMaxMs: 0 };
     }
 
     // ---- hooks (see the top of the file) ----
@@ -184,6 +184,9 @@ class UsbPort {
     // picked in the chooser), calls `handshake(usb)` (async, returns { layout: {rxEp, txEp, cmdEp, rxSize}, ... }) and starts
     // receiving (unless the option autoReceive is false). Resolves with what the handshake returned; rejects if anything failed
     // (the device is closed again).
+    // {device, shared: true}: the device is already open and belongs to another port (another interface or channel of the same
+    // adapter): this port only claims its own interface (none with iface -1), and closing it releases that interface instead of
+    // closing the device.
     openDevice(criteria, handshake) {
         const run = openLock.then(() => this._openDevice(criteria, handshake));
         openLock = run.catch(() => {});
@@ -204,10 +207,15 @@ class UsbPort {
                 d = cand.find(x => !x.opened) || cand[0];
                 if (!d) throw new Error('device is not among the permitted devices');
             }
-            if (!d.opened || !c.device) await d.open();
-            if (c.configuration && (d.configuration === null || d.configuration.configurationValue !== c.configuration)) await d.selectConfiguration(c.configuration);
-            else if (d.configuration === null) await d.selectConfiguration(1);
-            await d.claimInterface(this.opt.iface);
+            this.shared = !!(c.shared && c.device);
+            if (this.shared) {
+                if (!d.opened) throw new Error('the shared device is not open');
+            } else {
+                if (!d.opened || !c.device) await d.open();
+                if (c.configuration && (d.configuration === null || d.configuration.configurationValue !== c.configuration)) await d.selectConfiguration(c.configuration);
+                else if (d.configuration === null) await d.selectConfiguration(1);
+            }
+            if (this.opt.iface >= 0) await d.claimInterface(this.opt.iface);
             const hs = await handshake(d);
             const layout = hs.layout;
 
@@ -226,9 +234,16 @@ class UsbPort {
             return hs;
         } catch (err) {
             if (this.usb === d) this.usb = null;
-            if (d && d.opened) d.close().catch(() => {});
+            if (d && d.opened) this.release(d);
             throw err;
         }
+    }
+
+    // Gives the device back: closes it, or for a shared device releases this port's interface only
+    release(d) {
+        if (!this.shared) return d.close().catch(() => {});
+        if (this.opt.iface < 0 || !d.opened) return Promise.resolve();
+        return d.releaseInterface(this.opt.iface).catch(() => {});
     }
 
     // Ends the session at the owner's request. Resolves with false if the port was not open.
@@ -236,7 +251,7 @@ class UsbPort {
         const d = this.usb;
         if (!d) return false;
         this.teardown();
-        try { await d.close(); } catch (e) { /* already gone */ }
+        await this.release(d);
         return true;
     }
 
@@ -246,7 +261,7 @@ class UsbPort {
         if (!d) return;
         this.warn('lost:', reason);
         this.teardown();
-        d.close().catch(() => {});
+        this.release(d);
         this.onLost(reason);
     }
 
@@ -406,8 +421,10 @@ class UsbPort {
         let finish;
         this.recoveryDone = new Promise(res => { finish = res; });
         try {
-            await d.releaseInterface(this.opt.iface);
-            await d.claimInterface(this.opt.iface);
+            if (this.opt.iface >= 0) {
+                await d.releaseInterface(this.opt.iface);
+                await d.claimInterface(this.opt.iface);
+            }
             if (this.usb !== d) return;
             this.slotErr.fill(0);
             this.pingFails = 0;
@@ -480,6 +497,7 @@ class UsbPort {
             this.st.txXfers++;
             this.st.txFrames += item.parts ? item.parts.length : 1;
             let p, ok = true, again = false;
+            const t0 = performance.now();
             try { p = d.transferOut(item.ep, item.data); } catch (e) { p = Promise.reject(e); }
             p.then(r => {
                 if (r.status === 'stall') {
@@ -505,6 +523,10 @@ class UsbPort {
                 this.warn('transmit failed (' + describeTx(item) + '): ' + errText(err));
                 if (this.usb === d && isGone(err) && !this.recovering) this.lost(errText(err));
             }).finally(() => {
+                // how long the adapter took to accept it (a full transmit queue holds the transfer back with NAK: no error, only time)
+                const dt = performance.now() - t0;
+                this.st.txOutMs += dt;
+                if (dt > this.st.txOutMaxMs) this.st.txOutMaxMs = dt;
                 this.txInflight--;
                 if (!again) this.finishTx(item, ok);
                 this.pumpTx();

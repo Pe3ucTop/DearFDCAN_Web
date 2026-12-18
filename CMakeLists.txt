@@ -33,7 +33,7 @@ endif()
 set(CMAKE_C_FLAGS_RELEASE "-O2")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 
-set(IMGUI_DIR "/Src_Libs/imgui" CACHE PATH "Dear ImGui sources (imgui.cpp, backends/)")
+set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libs/imgui" CACHE PATH "Dear ImGui sources (imgui.cpp, backends/)")
 set(DEARFDCAN_OUT "${CMAKE_BINARY_DIR}" CACHE PATH "Directory that gets single/ and multi/ (the results)")
 set(DEARFDCAN_DOCS_DIR "${CMAKE_SOURCE_DIR}/docs" CACHE PATH "GitHub Pages folder: the single-file page is copied there")
 option(DEARFDCAN_PUBLISH_DOCS "Copy the single-file page to DEARFDCAN_DOCS_DIR" ON)

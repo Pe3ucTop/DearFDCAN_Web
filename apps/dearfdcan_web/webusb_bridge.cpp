@@ -31,7 +31,8 @@ EM_JS(void, js_webusb_init, (), {
     const usb = Module.usb = { worker: null, serialWorker: null, staging: 0, stagingCap: 0, slots: [], epochs: [] };
     for (let i = 0; i < MAX_DEVICES; i++) {
         // { transport: 'usb', device: USBDevice, state } or { transport: 'serial', key, info, baud, state },
-        // state: 'connecting' | 'open' | 'closed'
+        // state: 'connecting' | 'open' | 'closed'. A further channel of a multi-channel USB adapter is a slot of its own with
+        // parent (the slot of channel 0) and channel (1..) set; it shares the USBDevice of its parent.
         usb.slots.push(null);
         usb.epochs.push(0);     // bumped on every (re)connect and on removal, never reset
     }
@@ -78,14 +79,15 @@ EM_JS(void, js_webusb_init, (), {
             // A serial port tells only its USB ids, if it is a USB serial adapter
             const i = slot.info;
             p = ["", i.usbVendorId !== undefined ? "USB serial port" : "Serial port", "", "", ""].map(usb.cstr);
-            _webusb_cb_device_added(dev, i.usbVendorId | 0, i.usbProductId | 0, p[0], p[1], p[2], p[3], p[4], 1);
+            _webusb_cb_device_added(dev, i.usbVendorId | 0, i.usbProductId | 0, p[0], p[1], p[2], p[3], p[4], 1, -1, 0);
         } else {
             const d = slot.device;
             const ver = (a, b, c) => a + "." + b + "." + c;
             p = [d.manufacturerName, d.productName, d.serialNumber,
                  ver(d.usbVersionMajor, d.usbVersionMinor, d.usbVersionSubminor),
                  ver(d.deviceVersionMajor, d.deviceVersionMinor, d.deviceVersionSubminor)].map(usb.cstr);
-            _webusb_cb_device_added(dev, d.vendorId, d.productId, p[0], p[1], p[2], p[3], p[4], 0);
+            _webusb_cb_device_added(dev, d.vendorId, d.productId, p[0], p[1], p[2], p[3], p[4], 0,
+                                    slot.channel ? slot.parent : -1, slot.channel | 0);
         }
         p.forEach(ptr => _free(ptr));
     };
@@ -103,7 +105,8 @@ EM_JS(void, js_webusb_init, (), {
         usb.worker.postMessage({
             type: 'open', dev: dev, epoch: epoch,
             vid: slot.device.vendorId, pid: slot.device.productId,
-            serial: slot.device.serialNumber || null
+            serial: slot.device.serialNumber || null,
+            parent: slot.channel ? slot.parent : undefined, channel: slot.channel | 0
         });
     };
 
@@ -180,8 +183,12 @@ EM_JS(void, js_webusb_init, (), {
         case 'ctrl_ack':
             _webusb_cb_ctrl_ack(m.dev, m.request, m.ok ? 1 : 0);
             break;
+        case 'txq':
+            _webusb_cb_txq(m.dev, m.taken | 0, m.dropped | 0);
+            break;
         case 'stats':
-            _webusb_cb_stats(m.dev, m.rxPerSec, m.txDropped, m.recoveries, m.rxErrors, m.txErrors, m.txGateMs | 0, m.txXfers | 0, m.txFrames | 0);
+            _webusb_cb_stats(m.dev, m.rxPerSec, m.txDropped, m.recoveries, m.rxErrors, m.txErrors, m.txGateMs | 0, m.txXfers | 0, m.txFrames | 0,
+                             m.txOutMs | 0, m.txOutMaxMs | 0);
             break;
         case 'log': {
             const text = usb.cstr(m.text);
@@ -213,15 +220,16 @@ EM_JS(void, js_webusb_request, (), {
     }
     navigator.usb.requestDevice({ filters: [] })
         .then(device => {
-            let dev = usb.slots.findIndex(s => s && s.transport === 'usb' && s.device === device);
+            // (only the slots of channel 0: the further channels of an adapter follow it)
+            let dev = usb.slots.findIndex(s => s && s.transport === 'usb' && !s.channel && s.device === device);
             if (dev < 0 && device.serialNumber) {
-                dev = usb.slots.findIndex(s => s && s.transport === 'usb' && s.device.serialNumber === device.serialNumber &&
+                dev = usb.slots.findIndex(s => s && s.transport === 'usb' && !s.channel && s.device.serialNumber === device.serialNumber &&
                                                s.device.vendorId === device.vendorId &&
                                                s.device.productId === device.productId);
             }
             if (dev >= 0) {
                 if (usb.slots[dev].state !== 'closed') {
-                    usb.notify("This adapter is already connected as device " + (dev + 1));
+                    usb.notify("This adapter is already connected");
                     return;
                 }
                 usb.slots[dev].device = device;
@@ -267,7 +275,7 @@ EM_JS(void, js_serial_request, (int baud), {
             let dev = usb.slots.findIndex(s => s && s.transport === 'serial' && s.key === key);
             if (dev >= 0) {
                 if (usb.slots[dev].state !== 'closed') {
-                    usb.notify("This port is already connected as device " + (dev + 1));
+                    usb.notify("This port is already connected");
                     return;
                 }
                 usb.slots[dev].baud = baud;
@@ -301,11 +309,40 @@ EM_JS(void, js_serial_set_baud, (int dev, int baud), {
     if (usb && usb.slots[dev] && usb.slots[dev].transport === 'serial') usb.slots[dev].baud = baud;
 });
 
-// Reconnect the adapter of a known, closed slot
+// Reconnect the adapter of a known, closed slot (a further channel only while its adapter's channel 0 is open)
 EM_JS(void, js_webusb_connect, (int dev), {
     const usb = Module.usb;
     if (!usb || !usb.worker || !usb.slots[dev] || usb.slots[dev].state !== 'closed') return;
+    const s = usb.slots[dev];
+    if (s.channel) {
+        const p = usb.slots[s.parent];
+        if (!p || p.state !== 'open') { usb.notify("Connect the adapter (its channel 1) first"); return; }
+        s.device = p.device;
+    }
     usb.open(dev);
+});
+
+// Opens channel `channel` (1..) of the multi-channel USB adapter in slot `parent` in a slot of its own: the slot it had before, else a
+// free one. Returns the slot, -1 if there is none free (or the parent is not an open USB adapter).
+EM_JS(int, js_webusb_open_channel, (int parent, int channel), {
+    const usb = Module.usb;
+    if (!usb || !usb.worker) return -1;
+    const p = usb.slots[parent];
+    if (!p || p.transport !== 'usb' || p.channel || p.state !== 'open') return -1;
+    let dev = usb.slots.findIndex(s => s && s.transport === 'usb' && s.parent === parent && s.channel === channel);
+    if (dev >= 0) {
+        if (usb.slots[dev].state !== 'closed') return dev;
+    } else {
+        dev = usb.slots.findIndex(s => !s);
+        if (dev < 0) {
+            usb.notify("No free device slot for channel " + (channel + 1) + " of the adapter: remove a device first");
+            return -1;
+        }
+        usb.slots[dev] = { transport: 'usb', device: p.device, parent: parent, channel: channel, state: 'closed' };
+    }
+    usb.slots[dev].device = p.device;
+    usb.open(dev);
+    return dev;
 });
 
 // Close the adapter of a slot (the worker answers with 'closed'); the slot stays
@@ -326,17 +363,17 @@ EM_JS(void, js_webusb_remove, (int dev), {
 });
 
 // Gate processing of received frames of an adapter and (re)configure its IN endpoint
-EM_JS(void, js_webusb_set_rx_pump, (int dev, int enable, int ep, int max_len, int flags), {
+EM_JS(void, js_webusb_set_rx_pump, (int dev, int enable, int ep, int max_len, int flags, int tx_queue_bytes), {
     const usb = Module.usb;
     if (!usb || !usb.worker) return;
     usb.worker.postMessage({ type: 'rx', dev: dev, enable: !!enable, ep: ep & 0x7F, size: max_len,
-                             elmue: !!(flags & 1), ts: !!(flags & 2), blobs: !!(flags & 4) });
+                             elmue: !!(flags & 1), ts: !!(flags & 2), blobs: !!(flags & 4), txQueueBytes: tx_queue_bytes });
 });
 
-EM_JS(void, js_webusb_tx_fifo, (int dev, int slots), {
+EM_JS(void, js_webusb_tx_mode, (int dev, int slots, int no_echo, int inflight), {
     const usb = Module.usb;
     if (!usb || !usb.worker) return;
-    usb.worker.postMessage({ type: 'tx_fifo', dev: dev, slots: slots });
+    usb.worker.postMessage({ type: 'tx_fifo', dev: dev, slots: slots, noEcho: !!no_echo, inflight: inflight });
 });
 
 // Commands for the CAN core in the worker: 1 = clear ID table, 2 = clear trace, 3 = trace on/off
@@ -371,19 +408,21 @@ EM_JS(void, js_webusb_cmd_out, (int dev, int id, const uint8_t* data, int len), 
 });
 
 // Queue a Vendor Control IN transfer on EP0 (result arrives as 'ctrl_in')
-EM_JS(void, js_webusb_control_in, (int dev, int request, int value, int index, int length), {
+EM_JS(void, js_webusb_control_in, (int dev, int request, int value, int index, int length, int id), {
     const usb = Module.usb;
     if (!usb || !usb.worker) return;
-    usb.worker.postMessage({ type: 'ctrl_in', dev: dev, request: request, value: value, index: index, length: length });
+    usb.worker.postMessage({ type: 'ctrl_in', dev: dev, request: request, value: value, index: index, length: length, id: id });
 });
 
 // Extern C callbacks invoked from JS
 extern "C" {
     EMSCRIPTEN_KEEPALIVE void webusb_cb_device_added(int dev, int vid, int pid, const char* mfg, const char* prod,
                                                      const char* serial, const char* usb_ver, const char* dev_ver,
-                                                     int is_serial) {
+                                                     int is_serial, int parent, int channel) {
         UsbDeviceInfo info;
         info.is_serial = is_serial != 0;
+        info.parent = parent;
+        info.channel = channel;
         info.vid = static_cast<uint16_t>(vid);
         info.pid = static_cast<uint16_t>(pid);
         info.manufacturer = mfg ? mfg : "";
@@ -411,7 +450,7 @@ extern "C" {
     }
 
     EMSCRIPTEN_KEEPALIVE void webusb_cb_ctrl_in(int dev, int request, const uint8_t* data, int len) {
-        WebUsbBridge::GetInstance().InternalOnControlIn(dev, static_cast<uint8_t>(request), data, len);
+        WebUsbBridge::GetInstance().InternalOnControlIn(dev, request, data, len);
     }
 
     EMSCRIPTEN_KEEPALIVE void webusb_cb_ctrl_ack(int dev, int request, int ok) {
@@ -442,12 +481,18 @@ extern "C" {
         WebUsbBridge::GetInstance().InternalOnLog(dev, level, text);
     }
 
+    EMSCRIPTEN_KEEPALIVE void webusb_cb_txq(int dev, int taken, int dropped) {
+        WebUsbBridge::GetInstance().InternalOnTxQueue(dev, static_cast<uint32_t>(taken), static_cast<uint32_t>(dropped));
+    }
+
     EMSCRIPTEN_KEEPALIVE void webusb_cb_stats(int dev, int rx_per_sec, int tx_dropped, int recoveries,
-                                              int rx_errors, int tx_errors, int tx_gate_ms, int tx_transfers, int tx_frames) {
+                                              int rx_errors, int tx_errors, int tx_gate_ms, int tx_transfers, int tx_frames,
+                                              int tx_out_ms, int tx_out_max_ms) {
         WebUsbBridge::GetInstance().InternalOnStats(dev, static_cast<uint32_t>(rx_per_sec), static_cast<uint32_t>(tx_dropped),
                                                     static_cast<uint32_t>(recoveries), static_cast<uint32_t>(rx_errors),
                                                     static_cast<uint32_t>(tx_errors), static_cast<uint32_t>(tx_gate_ms),
-                                                    static_cast<uint32_t>(tx_transfers), static_cast<uint32_t>(tx_frames));
+                                                    static_cast<uint32_t>(tx_transfers), static_cast<uint32_t>(tx_frames),
+                                                    static_cast<uint32_t>(tx_out_ms), static_cast<uint32_t>(tx_out_max_ms));
     }
 }
 
@@ -477,6 +522,11 @@ void WebUsbBridge::SetSerialBaud(int dev, int baud) {
     if (ValidDevice(dev)) js_serial_set_baud(dev, baud);
 }
 
+int WebUsbBridge::OpenChannel(int parent, int channel) {
+    if (!ValidDevice(parent) || channel <= 0 || channel >= kMaxChannels) return -1;
+    return js_webusb_open_channel(parent, channel);
+}
+
 void WebUsbBridge::ConnectDevice(int dev) {
     if (ValidDevice(dev)) js_webusb_connect(dev);
 }
@@ -491,14 +541,14 @@ void WebUsbBridge::RemoveDevice(int dev) {
     dev_stats_[dev] = UsbDeviceStats();
 }
 
-void WebUsbBridge::StartRxPump(int dev, int endpoint, int max_packet_size, int flags) {
+void WebUsbBridge::StartRxPump(int dev, int endpoint, int max_packet_size, int flags, int tx_queue_bytes) {
     if (!ValidDevice(dev)) return;
     dev_stats_[dev].sync = ClockSyncStats();         // the estimates of the previous run do not apply
-    js_webusb_set_rx_pump(dev, 1, endpoint, max_packet_size, flags);
+    js_webusb_set_rx_pump(dev, 1, endpoint, max_packet_size, flags, tx_queue_bytes);
 }
 
 void WebUsbBridge::StopRxPump(int dev) {
-    if (ValidDevice(dev)) js_webusb_set_rx_pump(dev, 0, 0, 0, 0);
+    if (ValidDevice(dev)) js_webusb_set_rx_pump(dev, 0, 0, 0, 0, 0);
 }
 
 void WebUsbBridge::TransferOut(int dev, int endpoint, const uint8_t* data, int length) {
@@ -509,8 +559,8 @@ void WebUsbBridge::ControlTransferOut(int dev, uint8_t request, uint16_t value, 
     if (ValidDevice(dev)) js_webusb_control_out(dev, request, value, index, data, length, id);
 }
 
-void WebUsbBridge::ControlTransferIn(int dev, uint8_t request, uint16_t value, uint16_t index, uint16_t length) {
-    if (ValidDevice(dev)) js_webusb_control_in(dev, request, value, index, length);
+void WebUsbBridge::ControlTransferIn(int dev, uint8_t request, uint16_t value, uint16_t index, uint16_t length, int id) {
+    if (ValidDevice(dev)) js_webusb_control_in(dev, request, value, index, length, id);
 }
 
 void WebUsbBridge::CommandOut(int dev, int id, const uint8_t* data, int length) {
@@ -527,8 +577,8 @@ void WebUsbBridge::ClearTrace() {
     js_webusb_core_cmd(2, 0);
 }
 
-void WebUsbBridge::SetTxFifoSlots(int dev, int slots) {
-    if (ValidDevice(dev)) js_webusb_tx_fifo(dev, slots);
+void WebUsbBridge::SetTxMode(int dev, int slots, bool no_echo, int inflight) {
+    if (ValidDevice(dev)) js_webusb_tx_mode(dev, slots, no_echo ? 1 : 0, inflight);
 }
 
 void WebUsbBridge::SetTraceEnabled(bool enable) {
@@ -599,7 +649,7 @@ void WebUsbBridge::InternalOnSnapshot(const uint8_t* data, int length) {
     if (on_snapshot_) on_snapshot_(view);
 }
 
-void WebUsbBridge::InternalOnControlIn(int dev, uint8_t request, const uint8_t* data, int length) {
+void WebUsbBridge::InternalOnControlIn(int dev, int request, const uint8_t* data, int length) {
     if (!ValidDevice(dev)) return;
     if (on_control_in_) on_control_in_(dev, request, data, length);
 }
@@ -624,9 +674,15 @@ void WebUsbBridge::InternalOnEvents(int dev, const char* text) {
     if (on_events_) on_events_(dev, std::string(text));
 }
 
+void WebUsbBridge::InternalOnTxQueue(int dev, uint32_t taken, uint32_t dropped) {
+    if (!ValidDevice(dev)) return;
+    dev_stats_[dev].tx_taken = taken;
+    dev_stats_[dev].tx_queue_dropped = dropped;
+}
+
 void WebUsbBridge::InternalOnStats(int dev, uint32_t rx_per_sec, uint32_t tx_dropped, uint32_t recoveries,
                                    uint32_t rx_errors, uint32_t tx_errors, uint32_t tx_gate_ms, uint32_t tx_transfers,
-                                   uint32_t tx_frames) {
+                                   uint32_t tx_frames, uint32_t tx_out_ms, uint32_t tx_out_max_ms) {
     if (!ValidDevice(dev)) return;
     UsbDeviceStats& s = dev_stats_[dev];
     s.rx_per_sec = rx_per_sec;
@@ -637,4 +693,6 @@ void WebUsbBridge::InternalOnStats(int dev, uint32_t rx_per_sec, uint32_t tx_dro
     s.tx_gate_ms = tx_gate_ms;
     s.tx_transfers = tx_transfers;
     s.tx_frames = tx_frames;
+    s.tx_out_ms = tx_out_ms;
+    s.tx_out_max_ms = tx_out_max_ms;
 }

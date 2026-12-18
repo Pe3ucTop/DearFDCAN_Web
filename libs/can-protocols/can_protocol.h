@@ -30,7 +30,7 @@ public:
 
     // Search limited to the registers of the controller (see CanProtocolUtils)
     static bool AutoCalculateBittiming(uint32_t fclk_hz, uint32_t target_bitrate_bps, float sample_point_pct,
-                                       const CanBitTimingLimits& limits, CanBittiming& out_bt);
+                                       const CanBitTimingLimits& limits, CanBittiming& out_bt, bool prefer_low_brp = false);
 
     // ---- gs_usb shortcuts kept for callers that only deal with gs_usb ----
     std::vector<CanMessage> ParseRxBuffer(const uint8_t* buffer, int length);
